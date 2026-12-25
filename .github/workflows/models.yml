@@ -1,0 +1,38 @@
+name: Publish models
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install converter
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "transformers>=4.40" ctranslate2 sentencepiece
+      - name: Convert and split
+        run: |
+          mkdir -p out
+          for m in large-v3-turbo large-v3; do
+            ct2-transformers-converter --model openai/whisper-$m --output_dir conv/$m \
+              --copy_files tokenizer.json preprocessor_config.json --quantization int8 --low_cpu_mem_usage
+            python tools/split_model.py conv/$m $m out
+            rm -rf conv/$m ~/.cache/huggingface
+          done
+          ls -l out
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete models-v1 --yes --cleanup-tag || true
+          gh release create models-v1 --prerelease --title "مدل‌های صدانویس" \
+            --notes "فایل‌های مدل برای دانلود از داخل برنامهٔ صدانویس. لازم نیست دستی دانلود کنید." out/*

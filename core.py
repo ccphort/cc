@@ -1,0 +1,543 @@
+# -*- coding: utf-8 -*-
+"""هستهٔ صدانویس: تنظیمات، مدل‌ها، ضبط، تبدیل گفتار، تایپ و دانلود مدل."""
+import hashlib
+import json
+import os
+import shutil
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+
+APP_NAME = "SedaNevis"
+APP_TITLE = "صدانویس"
+VERSION = "1.1.0"
+SAMPLE_RATE = 16000
+AUTHOR = "محمد قاسمی"
+TELEGRAM = "https://t.me/ccphort"
+GITHUB = "https://github.com/ccphort/cc"
+MODELS_BASE_URL = "https://github.com/ccphort/cc/releases/download/models-v1/"
+
+
+# ---------------------------------------------------------------- paths
+def base_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def resource(name):
+    """Bundled read-only file (icon) in onedir or source run."""
+    for d in (getattr(sys, "_MEIPASS", None), base_dir()):
+        if d and os.path.exists(os.path.join(d, name)):
+            return os.path.join(d, name)
+    return os.path.join(base_dir(), name)
+
+
+def data_dir():
+    root = os.environ.get("APPDATA") or os.path.expanduser("~")
+    d = os.path.join(root, APP_NAME)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def user_models_dir():
+    root = os.environ.get("LOCALAPPDATA") or data_dir()
+    d = os.path.join(root, APP_NAME, "models")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+LOG_PATH = os.path.join(data_dir(), "log.txt")
+CONFIG_PATH = os.path.join(data_dir(), "config.json")
+HISTORY_PATH = os.path.join(data_dir(), "history.json")
+
+
+def log(msg):
+    try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 2_000_000:
+            os.replace(LOG_PATH, LOG_PATH + ".old")
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg) + "\n")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- config
+DEFAULTS = {
+    "hotkey": "f9",
+    "mode": "hold",            # hold | toggle
+    "model": "large-v3-turbo",
+    "quality": "accurate",     # fast | balanced | accurate
+    "add_space": True,
+    "show_overlay": True,
+    "play_sounds": True,
+    "persian_punct": True,
+    "keep_history": True,
+    "theme": "auto",           # auto | light | dark
+    "mic": "",                 # device name, "" = Windows default
+    "close_to_tray": True,
+    "tray_hint_shown": False,
+}
+
+QUALITY_BEAM = {"fast": 1, "balanced": 3, "accurate": 5}
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except Exception:
+        pass
+    # v1.0 kept beam_size directly
+    if "beam_size" in cfg:
+        b = cfg.pop("beam_size")
+        cfg["quality"] = "fast" if b <= 1 else ("balanced" if b <= 3 else "accurate")
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_PATH)
+    except Exception as e:
+        log(f"save_config: {e}")
+
+
+# ---------------------------------------------------------------- history
+class History:
+    MAX = 300
+
+    def __init__(self):
+        self.items = []
+        try:
+            with open(HISTORY_PATH, encoding="utf-8") as f:
+                self.items = json.load(f)
+        except Exception:
+            self.items = []
+        self.lock = threading.Lock()
+
+    def add(self, text, audio_secs, proc_secs):
+        item = {"text": text, "time": time.strftime("%Y-%m-%d %H:%M"),
+                "audio": round(audio_secs, 1), "proc": round(proc_secs, 1)}
+        with self.lock:
+            self.items.insert(0, item)
+            del self.items[self.MAX:]
+        self.save()
+        return item
+
+    def remove(self, item):
+        with self.lock:
+            if item in self.items:
+                self.items.remove(item)
+        self.save()
+
+    def clear(self):
+        with self.lock:
+            self.items = []
+        self.save()
+
+    def save(self):
+        try:
+            with open(HISTORY_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.items, f, ensure_ascii=False, indent=1)
+        except Exception as e:
+            log(f"history save: {e}")
+
+    def words_today(self):
+        today = time.strftime("%Y-%m-%d")
+        return sum(len(i["text"].split()) for i in self.items if i["time"].startswith(today))
+
+
+# ---------------------------------------------------------------- models
+MODELS = {
+    "large-v3-turbo": {
+        "title": "Turbo",
+        "subtitle": "سریع و دقیق — پیشنهاد برای استفادهٔ روزمره",
+        "size": "حدود ۸۰۰ مگابایت",
+    },
+    "large-v3": {
+        "title": "Large-v3",
+        "subtitle": "دقیق‌ترین مدل Whisper — فارسی را کمی بهتر می‌فهمد، حدود ۳ برابر کندتر",
+        "size": "حدود ۱٫۶ گیگابایت",
+    },
+}
+
+
+def model_dirs():
+    return [os.path.join(base_dir(), "models"), user_models_dir()]
+
+
+def model_path(name):
+    for d in model_dirs():
+        p = os.path.join(d, name)
+        if os.path.isfile(os.path.join(p, "model.bin")):
+            return p
+    return None
+
+
+def installed_models():
+    return [n for n in MODELS if model_path(n)] + sorted(
+        n for d in model_dirs() if os.path.isdir(d) for n in os.listdir(d)
+        if n not in MODELS and not n.startswith(".") and os.path.isfile(os.path.join(d, n, "model.bin")))
+
+
+def model_deletable(name):
+    p = model_path(name)
+    return bool(p) and os.path.normcase(os.path.dirname(p)) == os.path.normcase(user_models_dir())
+
+
+def delete_model(name):
+    if model_deletable(name):
+        shutil.rmtree(model_path(name), ignore_errors=True)
+
+
+# ---------------------------------------------------------------- model download
+class DownloadCancelled(Exception):
+    pass
+
+
+class ModelDownloader:
+    """Downloads a model listed in <name>.json on the models release.
+    Each file (model.bin split in parts) is resumable and checked by sha256."""
+
+    def __init__(self, name, on_progress, on_done):
+        self.name = name
+        self.on_progress = on_progress      # (done_bytes, total_bytes, speed_bps)
+        self.on_done = on_done              # (ok: bool, message: str)
+        self.cancel = threading.Event()
+        self.thread = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.cancel.set()
+
+    def _open(self, url, start=0):
+        req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{VERSION}"})
+        if start:
+            req.add_header("Range", f"bytes={start}-")
+        return urllib.request.urlopen(req, timeout=60)
+
+    def _manifest(self):
+        with self._open(MODELS_BASE_URL + self.name + ".json") as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def _run(self):
+        try:
+            man = self._manifest()
+            work = os.path.join(user_models_dir(), "." + self.name + ".partial")
+            os.makedirs(work, exist_ok=True)
+            pieces = []   # (local_file, url, size, sha)
+            for f in man["files"]:
+                for i, p in enumerate(f.get("parts") or [f]):
+                    local = os.path.join(work, f"{f['path']}.{i:03d}")
+                    pieces.append((local, MODELS_BASE_URL + p["name"], p["size"], p["sha256"]))
+            total = sum(p[2] for p in pieces)
+            self.done = sum(min(os.path.getsize(p[0]), p[2]) for p in pieces if os.path.exists(p[0]))
+            self.lock = threading.Lock()
+            self.t0, self.b0 = time.time(), self.done
+            self.on_progress(self.done, total, 0)
+
+            errors = []
+            queue_ = list(pieces)
+
+            def worker():
+                while not self.cancel.is_set():
+                    with self.lock:
+                        if not queue_:
+                            return
+                        piece = queue_.pop(0)
+                    try:
+                        self._fetch(piece, total)
+                    except DownloadCancelled:
+                        return
+                    except Exception as e:
+                        log(f"download {piece[1]}: {traceback.format_exc()}")
+                        errors.append(str(e))
+                        self.cancel.set()
+                        return
+
+            threads = [threading.Thread(target=worker, daemon=True) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            if errors:
+                raise RuntimeError(errors[0])
+            if self.cancel.is_set():
+                raise DownloadCancelled()
+
+            # assemble
+            final_tmp = os.path.join(user_models_dir(), "." + self.name + ".assemble")
+            shutil.rmtree(final_tmp, ignore_errors=True)
+            os.makedirs(final_tmp)
+            for f in man["files"]:
+                n = len(f.get("parts") or [f])
+                with open(os.path.join(final_tmp, f["path"]), "wb") as out:
+                    for i in range(n):
+                        with open(os.path.join(work, f"{f['path']}.{i:03d}"), "rb") as src:
+                            shutil.copyfileobj(src, out, 8 * 1024 * 1024)
+            final = os.path.join(user_models_dir(), self.name)
+            shutil.rmtree(final, ignore_errors=True)
+            os.replace(final_tmp, final)
+            shutil.rmtree(work, ignore_errors=True)
+            self.on_done(True, "")
+        except DownloadCancelled:
+            self.on_done(False, "cancelled")
+        except Exception as e:
+            log(traceback.format_exc())
+            self.on_done(False, str(e))
+
+    def _fetch(self, piece, total):
+        local, url, size, sha = piece
+        have = os.path.getsize(local) if os.path.exists(local) else 0
+        if have > size:
+            os.remove(local)
+            with self.lock:
+                self.done -= have
+            have = 0
+        for attempt in range(6):
+            try:
+                if have < size:
+                    with self._open(url, have) as r:
+                        if have and r.status != 206:      # server ignored Range
+                            with self.lock:
+                                self.done -= have
+                            have = 0
+                            mode = "wb"
+                        else:
+                            mode = "ab"
+                        with open(local, mode) as out:
+                            while True:
+                                if self.cancel.is_set():
+                                    raise DownloadCancelled()
+                                chunk = r.read(256 * 1024)
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                                have += len(chunk)
+                                with self.lock:
+                                    self.done += len(chunk)
+                                    dt = time.time() - self.t0
+                                    speed = (self.done - self.b0) / dt if dt > 0.5 else 0
+                                self.on_progress(self.done, total, speed)
+                if have == size and _sha256(local) == sha:
+                    return
+                log(f"bad piece {local} size={have}/{size}, retrying")
+                os.remove(local)
+                with self.lock:
+                    self.done -= have
+                have = 0
+            except DownloadCancelled:
+                raise
+            except Exception as e:
+                log(f"piece retry {attempt}: {e}")
+                if self.cancel.wait(min(30, 2 ** attempt)):
+                    raise DownloadCancelled()
+                have = os.path.getsize(local) if os.path.exists(local) else 0
+        raise RuntimeError("دانلود بعد از چند بار تلاش کامل نشد")
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- text cleanup
+ARABIC_TO_PERSIAN = str.maketrans({
+    "ي": "ی", "ى": "ی", "ك": "ک", "ة": "ه",
+    "٤": "۴", "٥": "۵", "٦": "۶",
+})
+
+
+def clean_text(text, persian_punct=True):
+    t = text.strip().translate(ARABIC_TO_PERSIAN)
+    if persian_punct:
+        t = t.replace(" ,", "،").replace(",", "،").replace("?", "؟").replace(";", "؛")
+    while "  " in t:
+        t = t.replace("  ", " ")
+    return t
+
+
+INITIAL_PROMPT = "سلام. این یک متن فارسی است، با نقطه‌گذاری درست و نیم‌فاصله."
+
+
+class Transcriber:
+    def __init__(self):
+        self.model = None
+        self.name = None
+        self.lock = threading.Lock()
+
+    def load(self, name):
+        from faster_whisper import WhisperModel
+        path = model_path(name)
+        if not path:
+            raise FileNotFoundError(name)
+        threads = max(4, (os.cpu_count() or 8) // 2)
+        with self.lock:
+            self.model = None
+            self.model = WhisperModel(path, device="cpu", compute_type="int8",
+                                      cpu_threads=threads, num_workers=1)
+            self.name = name
+        log(f"model loaded: {name} threads={threads}")
+
+    def transcribe(self, audio, beam_size=5, persian_punct=True):
+        with self.lock:
+            segments, _info = self.model.transcribe(
+                audio, language="fa", task="transcribe", beam_size=beam_size,
+                vad_filter=True, vad_parameters={"min_silence_duration_ms": 500},
+                initial_prompt=INITIAL_PROMPT, condition_on_previous_text=False,
+                without_timestamps=True)
+            return clean_text(" ".join(s.text for s in segments), persian_punct)
+
+
+# ---------------------------------------------------------------- microphones
+def list_microphones():
+    """Input devices on the default host API (avoids MME/WASAPI duplicates)."""
+    try:
+        import sounddevice as sd
+        devs = sd.query_devices()
+        default_in = sd.default.device[0]
+        api = devs[default_in]["hostapi"] if default_in is not None and default_in >= 0 else 0
+        names = []
+        for d in devs:
+            if d["max_input_channels"] > 0 and d["hostapi"] == api and d["name"] not in names:
+                names.append(d["name"])
+        return names
+    except Exception as e:
+        log(f"list_microphones: {e}")
+        return []
+
+
+def _device_index(name):
+    if not name:
+        return None
+    try:
+        import sounddevice as sd
+        for i, d in enumerate(sd.query_devices()):
+            if d["name"] == name and d["max_input_channels"] > 0:
+                return i
+    except Exception:
+        pass
+    return None
+
+
+class Recorder:
+    def __init__(self):
+        self.frames = []
+        self.stream = None
+        self.recording = False
+        self.rate = SAMPLE_RATE
+        self.level = 0.0
+
+    def start(self, mic_name=""):
+        import sounddevice as sd
+        import numpy as np
+        self.frames = []
+        self.recording = True
+        dev = _device_index(mic_name)
+
+        def cb(indata, _frames, _time, _status):
+            if self.recording:
+                self.frames.append(indata.copy())
+                self.level = float(np.sqrt(np.mean(indata ** 2)))
+
+        try:
+            self.rate = SAMPLE_RATE
+            self.stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                                         callback=cb, device=dev)
+        except Exception:
+            info = sd.query_devices(dev, "input")
+            self.rate = int(info["default_samplerate"])
+            self.stream = sd.InputStream(samplerate=self.rate, channels=1, dtype="float32",
+                                         callback=cb, device=dev)
+        self.stream.start()
+
+    def stop(self):
+        import numpy as np
+        self.recording = False
+        self.level = 0.0
+        try:
+            if self.stream:
+                self.stream.stop()
+                self.stream.close()
+        finally:
+            self.stream = None
+        if not self.frames:
+            return np.zeros(0, dtype="float32")
+        audio = np.concatenate(self.frames)[:, 0]
+        if self.rate != SAMPLE_RATE:
+            n = int(len(audio) * SAMPLE_RATE / self.rate)
+            audio = np.interp(np.linspace(0, len(audio) - 1, n),
+                              np.arange(len(audio)), audio).astype("float32")
+        return audio
+
+
+# ---------------------------------------------------------------- typing / sounds / autostart
+def type_text(text):
+    import keyboard
+    import pyperclip
+    old = None
+    try:
+        old = pyperclip.paste()
+    except Exception:
+        pass
+    pyperclip.copy(text)
+    time.sleep(0.05)
+    keyboard.send("ctrl+v")
+    time.sleep(0.35)
+    if old is not None:
+        try:
+            pyperclip.copy(old)
+        except Exception:
+            pass
+
+
+def beep(kind):
+    def run():
+        try:
+            import winsound
+            if kind == "start":
+                winsound.Beep(880, 70)
+            elif kind == "stop":
+                winsound.Beep(660, 70)
+            else:
+                winsound.Beep(330, 150)
+        except Exception:
+            pass
+    threading.Thread(target=run, daemon=True).start()
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def autostart_enabled():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, APP_NAME)
+            return True
+    except Exception:
+        return False
+
+
+def set_autostart(on):
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, f'"{sys.executable}" --tray')
+            else:
+                winreg.DeleteValue(k, APP_NAME)
+    except Exception as e:
+        log(f"autostart: {e}")
