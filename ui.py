@@ -20,7 +20,7 @@ from qfluentwidgets import (FluentWindow, FluentIcon as FIF, NavigationItemPosit
                             BodyLabel, CaptionLabel, StrongBodyLabel, ProgressBar, InfoBar,
                             InfoBarPosition, HyperlinkButton, IconWidget, setTheme, Theme,
                             setThemeColor, isDarkTheme, SystemTrayMenu, Action, MessageBox,
-                            qconfig)
+                            qconfig, MessageBoxBase)
 
 import core
 from core import log
@@ -785,6 +785,182 @@ def build_about(win):
     return area
 
 
+class WhatsNewDialog(MessageBoxBase):
+    def __init__(self, parent, version):
+        super().__init__(parent)
+        self.widget.setLayoutDirection(Qt.RightToLeft)
+        self.viewLayout.addWidget(TitleLabel("چه چیزی تازه است؟"))
+        self.viewLayout.addWidget(CaptionLabel(fa_digits(f"صدانویس نسخهٔ {version}")))
+        self.viewLayout.addSpacing(6)
+        for line in core.CHANGELOG.get(version, ["بهبودهای کوچک و رفع اشکال"]):
+            row = QHBoxLayout()
+            iw = IconWidget(FIF.ACCEPT)
+            iw.setFixedSize(16, 16)
+            row.addWidget(iw, 0, Qt.AlignTop)
+            row.addSpacing(6)
+            lb = BodyLabel(line)
+            lb.setWordWrap(True)
+            row.addWidget(lb, 1)
+            self.viewLayout.addLayout(row)
+        self.yesButton.setText("عالیه")
+        self.cancelButton.hide()
+        self.widget.setMinimumWidth(480)
+
+
+def build_update(win):
+    eng = win.engine
+    cfg = eng.cfg
+    area, lay = page_shell("update", "به‌روزرسانی")
+    card = CardWidget()
+    cl = QVBoxLayout(card)
+    cl.setContentsMargins(20, 18, 20, 18)
+    cl.setSpacing(8)
+    top = QHBoxLayout()
+    iw = IconWidget(FIF.UPDATE)
+    iw.setFixedSize(28, 28)
+    top.addWidget(iw)
+    top.addSpacing(8)
+    col = QVBoxLayout()
+    col.setSpacing(2)
+    win.upd_title = SubtitleLabel("صدانویس به‌روز است")
+    win.upd_sub = BodyLabel(fa_digits(f"نسخهٔ فعلی: {core.VERSION}"))
+    col.addWidget(win.upd_title)
+    col.addWidget(win.upd_sub)
+    top.addLayout(col, 1)
+    win.upd_check = PushButton(FIF.SYNC, "بررسی به‌روزرسانی")
+    win.upd_install = PrimaryPushButton(FIF.DOWNLOAD, "دانلود و نصب")
+    win.upd_stop = PushButton(FIF.PAUSE, "توقف")
+    for b in (win.upd_check, win.upd_install, win.upd_stop):
+        top.addWidget(b, 0, Qt.AlignVCenter)
+    cl.addLayout(top)
+    win.upd_notes = BodyLabel("")
+    win.upd_notes.setWordWrap(True)
+    win.upd_notes.setTextFormat(Qt.MarkdownText)
+    win.upd_bar = ProgressBar()
+    win.upd_bar.setRange(0, 1000)
+    win.upd_bar_text = CaptionLabel("")
+    cl.addWidget(win.upd_notes)
+    cl.addWidget(win.upd_bar)
+    cl.addWidget(win.upd_bar_text)
+    lay.addWidget(card)
+
+    g = SettingCardGroup("گزینه‌ها")
+    sw = SwitchButton()
+    sw.setOnText("روشن")
+    sw.setOffText("خاموش")
+    sw.setChecked(cfg.get("check_updates", True))
+    sw.checkedChanged.connect(lambda v: (cfg.__setitem__("check_updates", bool(v)), eng.save()))
+    c = SettingCard(FIF.SYNC, "بررسی خودکار", "هر بار که صدانویس اجرا می‌شود، بی‌صدا نسخهٔ جدید را چک می‌کند")
+    c.hBoxLayout.addWidget(sw, 0, Qt.AlignVCenter)
+    c.hBoxLayout.addSpacing(16)
+    g.addSettingCard(c)
+    lay.addWidget(g)
+    note = CaptionLabel("به‌روزرسانی فقط فایل‌های برنامه را عوض می‌کند؛ مدل‌ها، تنظیمات و تاریخچه دست نمی‌خورند. "
+                        "اگر گیت‌هاب در دسترس نبود، فیلترشکن را روشن کن.")
+    note.setWordWrap(True)
+    lay.addWidget(note)
+    lay.addStretch(1)
+
+    st = {"info": None, "dl": None}
+
+    def show(mode):
+        win.upd_check.setVisible(mode in ("idle", "found", "error"))
+        win.upd_check.setEnabled(mode != "checking")
+        win.upd_install.setVisible(mode == "found")
+        win.upd_stop.setVisible(mode == "downloading")
+        win.upd_bar.setVisible(mode in ("downloading", "installing"))
+        win.upd_bar_text.setVisible(mode in ("downloading", "installing"))
+        win.upd_notes.setVisible(bool(st["info"]) and mode in ("found", "downloading"))
+
+    def check(silent=False):
+        if st["dl"]:
+            return
+        if not silent:
+            win.upd_title.setText("در حال بررسی...")
+        win.upd_check.setEnabled(False)
+
+        def work():
+            try:
+                info = core.check_update()
+                err = None
+            except Exception as e:
+                log(f"check_update: {e}")
+                info, err = None, e
+            eng.call(lambda: done(info, err, silent))
+        threading.Thread(target=work, daemon=True).start()
+
+    def done(info, err, silent):
+        win.upd_check.setEnabled(True)
+        st["info"] = info
+        if err:
+            win.upd_title.setText("بررسی نشد")
+            win.upd_sub.setText("به گیت‌هاب وصل نشدم؛ اینترنت یا فیلترشکن را چک کن و دوباره بزن.")
+            show("error")
+        elif info:
+            win.upd_title.setText(fa_digits(f"نسخهٔ {info['version']} آماده است"))
+            win.upd_sub.setText(fa_digits(f"نسخهٔ فعلی: {core.VERSION}  ·  حجم دانلود: {fmt_bytes(info['size'])}"))
+            win.upd_notes.setText(info["notes"])
+            show("found")
+            if silent:
+                win.badge_update()
+        else:
+            win.upd_title.setText("صدانویس به‌روز است")
+            win.upd_sub.setText(fa_digits(f"نسخهٔ فعلی: {core.VERSION}  ·  آخرین بررسی: {time.strftime('%H:%M')}"))
+            show("idle")
+
+    def install():
+        info = st["info"]
+        if not info:
+            return
+
+        def prog(d, total, speed):
+            def ui():
+                win.upd_bar.setValue(int(1000 * d / max(total, 1)))
+                s = f"{fmt_bytes(d)} از {fmt_bytes(total)}"
+                if speed > 0:
+                    s += f"  ·  {speed / 1024:.0f} کیلوبایت بر ثانیه"
+                win.upd_bar_text.setText(fa_digits(s))
+            eng.call(ui)
+
+        def fin(ok, res):
+            def ui():
+                st["dl"] = None
+                if ok:
+                    win.upd_title.setText("در حال نصب...")
+                    win.upd_bar_text.setText("صدانویس چند ثانیه بسته می‌شود و با نسخهٔ جدید دوباره باز می‌شود.")
+                    show("installing")
+                    win.upd_bar.setValue(1000)
+                    QTimer.singleShot(1500, lambda: (core.apply_update(res), win.quit_app()))
+                elif res == "cancelled":
+                    win.upd_title.setText(fa_digits(f"نسخهٔ {info['version']} آماده است"))
+                    win.upd_install.setText("ادامهٔ دانلود")
+                    show("found")
+                else:
+                    win.upd_title.setText("دانلود نشد")
+                    win.upd_sub.setText("اینترنت یا فیلترشکن را چک کن و دوباره بزن؛ از همان‌جا ادامه می‌دهد.")
+                    win.upd_install.setText("ادامهٔ دانلود")
+                    show("found")
+            eng.call(ui)
+
+        st["dl"] = core.UpdateDownloader(info, prog, fin)
+        win.upd_title.setText(fa_digits(f"در حال دانلود نسخهٔ {info['version']}..."))
+        win.upd_bar.setValue(0)
+        win.upd_bar_text.setText("در حال اتصال...")
+        show("downloading")
+        st["dl"].start()
+
+    def stop():
+        if st["dl"]:
+            st["dl"].stop()
+
+    win.upd_check.clicked.connect(lambda: check(False))
+    win.upd_install.clicked.connect(install)
+    win.upd_stop.clicked.connect(stop)
+    show("idle")
+    win.check_update = check
+    return area
+
+
 # ================================================================ theme
 def apply_theme(cfg):
     t = cfg.get("theme", "auto")
@@ -815,8 +991,10 @@ class MainWindow(FluentWindow):
         self.settings = build_settings(self)
         self.models = build_models(self)
         self.about = build_about(self)
+        self.update_page = build_update(self)
         self.addSubInterface(self.home, FIF.HOME, "خانه")
         self.addSubInterface(self.models, FIF.ROBOT, "مدل‌ها")
+        self.addSubInterface(self.update_page, FIF.UPDATE, "به‌روزرسانی", NavigationItemPosition.BOTTOM)
         self.addSubInterface(self.settings, FIF.SETTING, "تنظیمات", NavigationItemPosition.BOTTOM)
         self.addSubInterface(self.about, FIF.INFO, "درباره", NavigationItemPosition.BOTTOM)
         self.navigationInterface.setExpandWidth(220)
@@ -897,11 +1075,29 @@ class MainWindow(FluentWindow):
         if not pasted:
             self.toast(item["text"], "success", 6000)
 
+    def badge_update(self):
+        self.tray.showMessage("نسخهٔ جدید صدانویس آماده است",
+                              "داشبورد ← به‌روزرسانی ← دانلود و نصب", QSystemTrayIcon.Information, 6000)
+        if self.isVisible():
+            InfoBar.info("", "نسخهٔ جدید صدانویس آماده است؛ از بخش «به‌روزرسانی» نصبش کن.",
+                         duration=8000, position=InfoBarPosition.TOP, parent=self)
+        self.pending_update_tab = True
+
+    def maybe_whats_new(self):
+        cfg = self.engine.cfg
+        if cfg.get("last_seen_version") == core.VERSION:
+            return
+        cfg["last_seen_version"] = core.VERSION
+        self.engine.save()
+        WhatsNewDialog(self, core.VERSION).exec()
+
     # ---------- window
     def show_window(self):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        if self.engine.cfg.get("last_seen_version") != core.VERSION:
+            QTimer.singleShot(400, self.maybe_whats_new)
 
     def closeEvent(self, e):
         if self.engine.cfg.get("close_to_tray", True) and not getattr(self, "_quitting", False):
@@ -1005,7 +1201,7 @@ def run(tray_mode=False, ui_selftest=None):
     if ui_selftest:
         win.show()
         def snap():
-            for page in (win.home, win.settings, win.models, win.about):
+            for page in (win.home, win.settings, win.models, win.about, win.update_page):
                 win.switchTo(page)
                 t = time.time()
                 while time.time() - t < 0.8:
@@ -1018,6 +1214,13 @@ def run(tray_mode=False, ui_selftest=None):
             while time.time() - t < 0.8:
                 app.processEvents()
             win.grab().save(f"{ui_selftest}-home-dark.png")
+            dlg = WhatsNewDialog(win, core.VERSION)
+            dlg.show()
+            t = time.time()
+            while time.time() - t < 0.8:
+                app.processEvents()
+            win.grab().save(f"{ui_selftest}-whatsnew.png")
+            dlg.close()
             app.quit()
         QTimer.singleShot(1200, snap)
         return app.exec()
@@ -1028,7 +1231,9 @@ def run(tray_mode=False, ui_selftest=None):
     win._server = server
 
     if not tray_mode:
-        win.show()
+        win.show_window()
     engine.bind_hotkey()
     engine.load_model()
+    if cfg.get("check_updates", True):
+        QTimer.singleShot(8000, lambda: win.check_update(True))
     return app.exec()

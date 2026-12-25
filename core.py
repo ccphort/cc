@@ -79,6 +79,20 @@ DEFAULTS = {
     "mic": "",                 # device name, "" = Windows default
     "close_to_tray": True,
     "tray_hint_shown": False,
+    "check_updates": True,
+    "last_seen_version": "",
+}
+
+# نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
+CHANGELOG = {
+    "1.1.0": [
+        "داشبورد جدید با طراحی ویندوز ۱۱، حالت روشن، تیره و هماهنگ با ویندوز",
+        "صفحهٔ خانه: وضعیت زنده، ضبط آزمایشی، کلمات امروز و تاریخچهٔ متن‌ها با کپی و حذف",
+        "همهٔ تنظیمات در یک جا: کلید میانبر، حالت ضبط، انتخاب میکروفون، سرعت یا دقت، صدای شروع و پایان و...",
+        "بخش مدل‌ها: دانلود مدل دقیق‌تر Large-v3 از داخل برنامه، قابل توقف و ادامه",
+        "بخش به‌روزرسانی: نسخهٔ جدید را خودش پیدا، دانلود و نصب می‌کند",
+        "پیام شناور تازه با نمایش بلندی صدا موقع ضبط",
+    ],
 }
 
 QUALITY_BEAM = {"fast": 1, "balanced": 3, "accurate": 5}
@@ -541,3 +555,132 @@ def set_autostart(on):
                 winreg.DeleteValue(k, APP_NAME)
     except Exception as e:
         log(f"autostart: {e}")
+
+
+# ---------------------------------------------------------------- app updates
+RELEASES_API = "https://api.github.com/repos/ccphort/cc/releases/latest"
+
+
+def _ver(tag):
+    out = []
+    for p in tag.lstrip("vV").split("."):
+        n = "".join(ch for ch in p if ch.isdigit())
+        out.append(int(n) if n else 0)
+    return tuple(out + [0] * (3 - len(out)))
+
+
+def check_update():
+    """Returns dict(version, notes, url, size, name) when a newer release exists, else None."""
+    req = urllib.request.Request(RELEASES_API, headers={
+        "User-Agent": f"{APP_NAME}/{VERSION}", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        rel = json.loads(r.read().decode("utf-8"))
+    tag = rel.get("tag_name", "")
+    if _ver(tag) <= _ver(VERSION):
+        return None
+    for a in rel.get("assets", []):
+        if a["name"].endswith("-update-no-model.zip"):
+            return {"version": tag.lstrip("vV"), "notes": rel.get("body") or "",
+                    "url": a["browser_download_url"], "size": a["size"], "name": a["name"]}
+    return None
+
+
+class UpdateDownloader(ModelDownloader):
+    """Resumable download of the update zip; on_done(ok, path_or_error)."""
+
+    def __init__(self, info, on_progress, on_done):
+        super().__init__("update", on_progress, on_done)
+        self.info = info
+
+    def _run(self):
+        try:
+            d = os.path.join(user_models_dir(), "..", "update")
+            d = os.path.abspath(d)
+            os.makedirs(d, exist_ok=True)
+            for old in os.listdir(d):
+                if old != self.info["name"]:
+                    try:
+                        os.remove(os.path.join(d, old))
+                    except Exception:
+                        pass
+            local = os.path.join(d, self.info["name"])
+            size = self.info["size"]
+            self.done = os.path.getsize(local) if os.path.exists(local) else 0
+            self.lock = threading.Lock()
+            self.t0, self.b0 = time.time(), self.done
+            self._fetch_plain(local, self.info["url"], size)
+            self.on_done(True, local)
+        except DownloadCancelled:
+            self.on_done(False, "cancelled")
+        except Exception as e:
+            log(traceback.format_exc())
+            self.on_done(False, str(e))
+
+    def _fetch_plain(self, local, url, size):
+        for attempt in range(8):
+            have = os.path.getsize(local) if os.path.exists(local) else 0
+            if have > size:
+                os.remove(local)
+                have = 0
+            self.done = have
+            if have == size:
+                import zipfile
+                if zipfile.is_zipfile(local):
+                    return
+                os.remove(local)
+                continue
+            try:
+                with self._open(url, have) as r:
+                    mode = "ab" if (have and r.status == 206) else "wb"
+                    if mode == "wb":
+                        self.done = 0
+                    with open(local, mode) as out:
+                        while True:
+                            if self.cancel.is_set():
+                                raise DownloadCancelled()
+                            chunk = r.read(256 * 1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            self.done += len(chunk)
+                            dt = time.time() - self.t0
+                            speed = (self.done - self.b0) / dt if dt > 0.5 else 0
+                            self.on_progress(self.done, size, speed)
+            except DownloadCancelled:
+                raise
+            except Exception as e:
+                log(f"update retry {attempt}: {e}")
+                if self.cancel.wait(min(30, 2 ** attempt)):
+                    raise DownloadCancelled()
+        raise RuntimeError("دانلود به‌روزرسانی کامل نشد")
+
+
+def apply_update(zip_path):
+    """Start a hidden PowerShell that waits for this app to exit, unpacks the zip over the
+    install folder and starts the app again. The caller must quit right after."""
+    import subprocess
+    import tempfile
+    target = base_dir()
+    exe = sys.executable if getattr(sys, "frozen", False) else ""
+    ps1 = os.path.join(tempfile.gettempdir(), "SedaNevis-update.ps1")
+    logf = os.path.join(data_dir(), "update-log.txt")
+    script = f"""$ErrorActionPreference = 'Stop'
+$log = '{logf}'
+try {{
+  Wait-Process -Id {os.getpid()} -Timeout 60 -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 800
+  Expand-Archive -LiteralPath '{zip_path}' -DestinationPath '{target}' -Force
+  Remove-Item -LiteralPath '{zip_path}' -Force -ErrorAction SilentlyContinue
+  "$(Get-Date) updated OK" | Out-File -Append -Encoding utf8 $log
+}} catch {{
+  "$(Get-Date) update FAILED: $_" | Out-File -Append -Encoding utf8 $log
+}}
+if ('{exe}' -ne '') {{ Start-Process -FilePath '{exe}' }}
+"""
+    with open(ps1, "w", encoding="utf-8-sig") as f:
+        f.write(script)
+    flags = 0x08000000 if os.name == "nt" else 0   # CREATE_NO_WINDOW
+    subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                      "-WindowStyle", "Hidden", "-File", ps1],
+                     creationflags=flags, close_fds=True)
+    log(f"update started from {zip_path}")
