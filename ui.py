@@ -8,7 +8,8 @@ import traceback
 import webbrowser
 
 from PySide6.QtCore import Qt, QObject, Signal, QTimer, QRectF, QSize, QUrl
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QPen, QBrush, QDesktopServices, QFont, QGuiApplication
+from PySide6.QtGui import (QColor, QIcon, QPainter, QPixmap, QPen, QBrush, QDesktopServices, QFont,
+                           QGuiApplication, QFontDatabase)
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QSystemTrayIcon, QFrame, QSizePolicy, QBoxLayout, QFileDialog)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -20,7 +21,7 @@ from qfluentwidgets import (FluentWindow, FluentIcon as FIF, NavigationItemPosit
                             BodyLabel, CaptionLabel, StrongBodyLabel, ProgressBar, InfoBar,
                             InfoBarPosition, HyperlinkButton, IconWidget, setTheme, Theme,
                             setThemeColor, isDarkTheme, SystemTrayMenu, Action, MessageBox,
-                            qconfig, MessageBoxBase, LineEdit, SearchLineEdit)
+                            qconfig, MessageBoxBase, LineEdit, SearchLineEdit, setFontFamilies)
 
 import core
 from core import log
@@ -72,6 +73,27 @@ class Emoji(QLabel):
         self.setFixedSize(size, size)
         self.setPixmap(QIcon(core.resource(f"emoji/{name}.png")).pixmap(size, size))
         self.setScaledContents(True)
+
+
+APP_FONT = "Segoe UI"
+
+
+def load_fonts(app):
+    """Register the bundled IRANSansX font and make it the app-wide font."""
+    global APP_FONT
+    import glob
+    fams = set()
+    for f in sorted(glob.glob(os.path.join(os.path.dirname(core.resource("fonts/x")), "*.ttf"))):
+        i = QFontDatabase.addApplicationFont(f)
+        if i >= 0:
+            fams.update(QFontDatabase.applicationFontFamilies(i))
+    if "IRANSansXFaNum" in fams:
+        APP_FONT = "IRANSansXFaNum"
+        setFontFamilies([APP_FONT, "Segoe UI"])
+        f = QFont(APP_FONT, 10)
+        f.setHintingPreference(QFont.PreferNoHinting)
+        app.setFont(f)
+    log(f"fonts: {sorted(fams)}")
 
 
 # ---------------------------------------------------------------- right-to-left navigation items
@@ -330,7 +352,7 @@ class Overlay(QWidget):
             self.hide()
             return
         self.text, self.color = text, QColor(color)
-        f = QFont("Segoe UI", 11)
+        f = QFont(APP_FONT, 11)
         f.setBold(True)
         self.setFont(f)
         w = self.fontMetrics().horizontalAdvance(text) + 76
@@ -1538,6 +1560,7 @@ def run(tray_mode=False, ui_selftest=None):
             return 0
         QLocalServer.removeServer(IPC_NAME)
 
+    load_fonts(app)
     cfg = core.load_config()
     apply_theme(cfg)
     engine = Engine(cfg, core.History(), core.Stats())
