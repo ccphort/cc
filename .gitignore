@@ -1,0 +1,7 @@
+models/
+dist/
+build/
+*.spec
+__pycache__/
+conv/
+*.mp3

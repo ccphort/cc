@@ -1,0 +1,87 @@
+name: Build Windows release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install app dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller==6.11.1
+
+      - name: Cache converted model
+        id: modelcache
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: whisper-large-v3-turbo-int8-v1
+
+      - name: Convert Whisper large-v3-turbo to CTranslate2 int8
+        if: steps.modelcache.outputs.cache-hit != 'true'
+        run: |
+          python -m venv conv
+          conv\Scripts\pip install --upgrade pip
+          conv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cpu
+          conv\Scripts\pip install "transformers>=4.40" ctranslate2 sentencepiece
+          conv\Scripts\ct2-transformers-converter --model openai/whisper-large-v3-turbo --output_dir models/large-v3-turbo --copy_files tokenizer.json preprocessor_config.json --quantization int8 --low_cpu_mem_usage
+          dir models\large-v3-turbo
+
+      - name: Build exe with PyInstaller
+        run: |
+          pyinstaller --noconfirm --clean --windowed --name SedaNevis `
+            --icon icon.ico `
+            --collect-all faster_whisper `
+            --collect-all ctranslate2 `
+            --collect-all onnxruntime `
+            --collect-all av `
+            --hidden-import pystray._win32 `
+            --hidden-import PIL._tkinter_finder `
+            seda_nevis.py
+          xcopy /E /I /Y models dist\SedaNevis\models
+          copy "README-FA.txt" "dist\SedaNevis\راهنما.txt"
+
+      - name: Make Persian test sample
+        run: |
+          pip install edge-tts
+          edge-tts --voice fa-IR-FaridNeural --text "سلام، امروز هوا خیلی خوب است و من می‌خواهم با ماشین به شمال بروم." --write-media sample_fa.mp3
+
+      - name: Self-test packaged exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\SedaNevis\SedaNevis.exe" -ArgumentList "--selftest","$PWD\sample_fa.mp3" -Wait -PassThru
+          Get-Content -Encoding UTF8 dist\SedaNevis\selftest.txt
+          if ($p.ExitCode -ne 0) { exit 1 }
+          Remove-Item dist\SedaNevis\selftest.txt
+
+      - name: Zip
+        run: |
+          7z a -tzip -mx=5 SedaNevis-${{ github.ref_name }}-windows.zip .\dist\SedaNevis\*
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          name: SedaNevis-windows
+          path: SedaNevis-*-windows.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: صدانویس ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: SedaNevis-*-windows.zip
