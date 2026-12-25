@@ -83,7 +83,15 @@ def load_fonts(app):
     global APP_FONT
     import glob
     fams = set()
-    for f in sorted(glob.glob(os.path.join(os.path.dirname(core.resource("fonts/x")), "*.ttf"))):
+    dirs = [os.path.join(d, "fonts") for d in (getattr(sys, "_MEIPASS", None), core.base_dir(),
+                                                  os.path.join(core.base_dir(), "_internal")) if d]
+    files = []
+    for d in dirs:
+        files = sorted(glob.glob(os.path.join(d, "*.ttf")))
+        if files:
+            break
+    log(f"font files: {len(files)} in {dirs}")
+    for f in files:
         i = QFontDatabase.addApplicationFont(f)
         if i >= 0:
             fams.update(QFontDatabase.applicationFontFamilies(i))
@@ -1582,6 +1590,9 @@ def run(tray_mode=False, ui_selftest=None):
             while time.time() - t < 0.8:
                 app.processEvents()
             win.grab().save(f"{ui_selftest}-home-light.png")
+            from PySide6.QtGui import QFontInfo
+            for wdg in (win.state_label, win.hint_label, win.test_btn, win.stat_words.val):
+                log(f"font check {type(wdg).__name__}: {QFontInfo(wdg.font()).family()}")
             dlg = WhatsNewDialog(win, core.VERSION)
             dlg.show()
             t = time.time()

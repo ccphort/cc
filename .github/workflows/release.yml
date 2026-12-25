@@ -78,6 +78,8 @@ jobs:
           $p = Start-Process -FilePath "dist\SedaNevis\Typino.exe" -ArgumentList "--ui-selftest","$PWD\shot" -Wait -PassThru
           if ($p.ExitCode -ne 0 -or -not (Test-Path "shot-home.png")) { Get-Content "$env:APPDATA\SedaNevis\log.txt" -ErrorAction SilentlyContinue; exit 1 }
           dir shot-*.png
+          Get-Content -Encoding UTF8 "$env:APPDATA\SedaNevis\log.txt" | Select-String "font"
+          if (-not (Select-String -Path "$env:APPDATA\SedaNevis\log.txt" -Pattern "font check .*IRANSans" -Quiet)) { exit 1 }
 
       - uses: actions/upload-artifact@v4
         with:

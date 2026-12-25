@@ -12,7 +12,7 @@ import urllib.request
 
 APP_NAME = "SedaNevis"
 APP_TITLE = "تایپینو"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 SAMPLE_RATE = 16000
 AUTHOR = "محمد قاسمی"
 TELEGRAM = "https://t.me/ccphort"
@@ -90,6 +90,9 @@ DEFAULTS = {
 
 # نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
 CHANGELOG = {
+    "1.3.2": [
+        "🔤 فونت ایران‌سنس حالا واقعاً روی همهٔ برنامه اعمال می‌شود",
+    ],
     "1.3.1": [
         "🔤 فونت برنامه شد ایران‌سنس (IRANSansX)",
     ],
