@@ -44,7 +44,7 @@ jobs:
 
       - name: Build exe with PyInstaller
         run: |
-          pyinstaller --noconfirm --clean --windowed --name SedaNevis `
+          pyinstaller --noconfirm --clean --windowed --name Typino `
             --icon icon.ico `
             --collect-all faster_whisper `
             --collect-all ctranslate2 `
@@ -57,6 +57,8 @@ jobs:
             --add-data "emoji;emoji" `
             --exclude-module tkinter `
             seda_nevis.py
+          Rename-Item dist\Typino SedaNevis
+          copy dist\SedaNevis\Typino.exe dist\SedaNevis\SedaNevis.exe
           copy "README-FA.txt" "dist\SedaNevis\راهنما.txt"
           copy icon.ico dist\SedaNevis\icon.ico
 
@@ -67,12 +69,12 @@ jobs:
 
       - name: Zip update (no model)
         run: |
-          7z a -tzip -mx=5 SedaNevis-${{ github.ref_name }}-update-no-model.zip .\dist\SedaNevis\*
+          7z a -tzip -mx=5 Typino-${{ github.ref_name }}-update-no-model.zip .\dist\SedaNevis\*
 
       - name: UI self-test
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath "dist\SedaNevis\SedaNevis.exe" -ArgumentList "--ui-selftest","$PWD\shot" -Wait -PassThru
+          $p = Start-Process -FilePath "dist\SedaNevis\Typino.exe" -ArgumentList "--ui-selftest","$PWD\shot" -Wait -PassThru
           if ($p.ExitCode -ne 0 -or -not (Test-Path "shot-home.png")) { Get-Content "$env:APPDATA\SedaNevis\log.txt" -ErrorAction SilentlyContinue; exit 1 }
           dir shot-*.png
 
@@ -87,28 +89,28 @@ jobs:
       - name: Self-test packaged exe
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath "dist\SedaNevis\SedaNevis.exe" -ArgumentList "--selftest","$PWD\sample_fa.mp3" -Wait -PassThru
+          $p = Start-Process -FilePath "dist\SedaNevis\Typino.exe" -ArgumentList "--selftest","$PWD\sample_fa.mp3" -Wait -PassThru
           Get-Content -Encoding UTF8 dist\SedaNevis\selftest.txt
           if ($p.ExitCode -ne 0) { exit 1 }
           Remove-Item dist\SedaNevis\selftest.txt
 
       - name: Zip
         run: |
-          7z a -tzip -mx=5 SedaNevis-${{ github.ref_name }}-windows.zip .\dist\SedaNevis\*
+          7z a -tzip -mx=5 Typino-${{ github.ref_name }}-windows.zip .\dist\SedaNevis\*
           Get-ChildItem *.zip | ForEach-Object { "$($_.Name) $($_.Length)" }
 
       - uses: actions/upload-artifact@v4
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
           name: SedaNevis-windows
-          path: SedaNevis-*-windows.zip
+          path: Typino-*-windows.zip
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          name: صدانویس ${{ github.ref_name }}
+          name: تایپینو ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
           files: |
-            SedaNevis-*-windows.zip
-            SedaNevis-*-update-no-model.zip
+            Typino-*-windows.zip
+            Typino-*-update-no-model.zip

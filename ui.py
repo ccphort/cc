@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""داشبورد صدانویس با طراحی Fluent ویندوز ۱۱."""
+"""داشبورد تایپینو با طراحی Fluent ویندوز ۱۱."""
 import os
 import sys
 import threading
@@ -72,6 +72,56 @@ class Emoji(QLabel):
         self.setFixedSize(size, size)
         self.setPixmap(QIcon(core.resource(f"emoji/{name}.png")).pixmap(size, size))
         self.setScaledContents(True)
+
+
+# ---------------------------------------------------------------- right-to-left navigation items
+def _patch_navigation_rtl():
+    from PySide6.QtCore import QRect, QPoint, QRectF as _QRectF
+    from PySide6.QtGui import QCursor
+    from qfluentwidgets.components.navigation import navigation_widget as nw
+    from qfluentwidgets.common.icon import drawIcon
+    from qfluentwidgets.common.color import autoFallbackThemeColor
+
+    def indicatorRect(self):
+        m = self._margins()
+        return _QRectF(self.width() - m.right() - 3, 10, 3, 16)
+
+    def paintEvent(self, e):
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
+        painter.setPen(Qt.NoPen)
+        if self.isPressed:
+            painter.setOpacity(0.7)
+        if not self.isEnabled():
+            painter.setOpacity(0.4)
+        c = 255 if isDarkTheme() else 0
+        m = self._margins()
+        pl, pr = m.left(), m.right()
+        globalRect = QRect(self.mapToGlobal(QPoint()), self.size())
+        if self._canDrawIndicator():
+            painter.setBrush(QColor(c, c, c, 6 if self.isEnter else 10))
+            painter.drawRoundedRect(self.rect(), 5, 5)
+            painter.setBrush(autoFallbackThemeColor(self.lightIndicatorColor, self.darkIndicatorColor))
+            painter.drawRoundedRect(self.indicatorRect(), 1.5, 1.5)
+        elif ((self.isEnter and globalRect.contains(QCursor.pos())) or self.isAboutSelected) and self.isEnabled():
+            painter.setBrush(QColor(c, c, c, 6 if self.isAboutSelected else 10))
+            painter.drawRoundedRect(self.rect(), 5, 5)
+        w = self.width()
+        if self.isCompacted:
+            drawIcon(self._icon, painter, _QRectF(11.5 + pl, 8, 20, 20))
+            return
+        drawIcon(self._icon, painter, _QRectF(w - pr - 12 - 20, 8, 20, 20))
+        painter.setFont(self.font())
+        painter.setPen(self.textColor())
+        right = w - pr - 44
+        painter.drawText(_QRectF(13 + pl, 0, right - 13 - pl, self.height()),
+                         Qt.AlignVCenter | Qt.AlignRight | Qt.AlignAbsolute, self.text())
+
+    nw.NavigationPushButton.paintEvent = paintEvent
+    nw.NavigationPushButton.indicatorRect = indicatorRect
+
+
+_patch_navigation_rtl()
 
 
 # ================================================================ engine
@@ -206,7 +256,7 @@ class Engine(QObject):
         if self.state != "ready":
             msg = {"loading": "هنوز در حال آماده شدنم، چند لحظه صبر کن",
                    "busy": "هنوز دارم جملهٔ قبلی را می‌نویسم",
-                   "nomodel": "اول از بخش مدل‌ها یک مدل نصب کن"}.get(self.state, "صدانویس آماده نیست")
+                   "nomodel": "اول از بخش مدل‌ها یک مدل نصب کن"}.get(self.state, "تایپینو آماده نیست")
             self.call(lambda: self.notify.emit(msg, "warning", 2500))
             return
         try:
@@ -370,6 +420,7 @@ def page_shell(name, title, emoji=None):
     head.addWidget(TitleLabel(title))
     head.addStretch(1)
     lay.addLayout(head)
+    area.head = head
     area.setWidget(inner)
     area.setLayoutDirection(Qt.RightToLeft)
     area.enableTransparentBackground() if hasattr(area, "enableTransparentBackground") else None
@@ -431,7 +482,29 @@ class HistoryCard(CardWidget):
 # ================================================================ pages
 def build_home(win):
     eng = win.engine
-    area, lay = page_shell("home", "صدانویس", "studio_microphone")
+    area, lay = page_shell("home", "تایپینو", "studio_microphone")
+    win.theme_btn = TransparentToolButton()
+    win.theme_btn.setFixedSize(40, 40)
+    win.theme_btn.setIconSize(QSize(26, 26))
+
+    def sync_theme_btn():
+        dark = isDarkTheme()
+        win.theme_btn.setIcon(emo("sun" if dark else "crescent_moon"))
+        win.theme_btn.setToolTip("حالت روشن" if dark else "حالت تیره")
+
+    def toggle_theme():
+        eng.cfg["theme"] = "light" if isDarkTheme() else "dark"
+        eng.save()
+        apply_theme(eng.cfg)
+        QTimer.singleShot(50, sync_theme_btn)
+        if hasattr(win, "theme_combo"):
+            win.theme_combo.blockSignals(True)
+            win.theme_combo.setCurrentIndex(list(THEME_TEXT).index(eng.cfg["theme"]))
+            win.theme_combo.blockSignals(False)
+    win.theme_btn.clicked.connect(toggle_theme)
+    win.sync_theme_btn = sync_theme_btn
+    sync_theme_btn()
+    area.head.addWidget(win.theme_btn)
 
     # status card
     card = CardWidget()
@@ -673,8 +746,9 @@ def build_settings(win):
         cfg["theme"] = t
         eng.save()
         apply_theme(cfg)
-    card(g, "artist_palette", "حالت نمایش", "روشن، تیره یا هماهنگ با ویندوز",
-         combo(THEME_TEXT, cfg.get("theme", "auto"), set_theme))
+        QTimer.singleShot(50, win.sync_theme_btn)
+    win.theme_combo = combo(THEME_TEXT, cfg.get("theme", "dark"), set_theme)
+    card(g, "artist_palette", "حالت نمایش", "روشن، تیره یا هماهنگ با ویندوز", win.theme_combo)
     def set_accent(a):
         cfg["accent"] = a
         eng.save()
@@ -695,7 +769,7 @@ def build_settings(win):
     auto.setChecked(core.autostart_enabled())
     auto.checkedChanged.connect(lambda v: core.set_autostart(bool(v)))
     card(g, "rocket", "اجرا همراه با ویندوز", "بی‌صدا کنار ساعت اجرا می‌شود", auto)
-    card(g, "laptop", "بستن پنجره = رفتن کنار ساعت", "با بستن داشبورد، صدانویس همچنان کار می‌کند",
+    card(g, "laptop", "بستن پنجره = رفتن کنار ساعت", "با بستن داشبورد، تایپینو همچنان کار می‌کند",
          switch(None, "close_to_tray"))
     folder = PushButton(FIF.FOLDER, "باز کردن")
     folder.clicked.connect(lambda: os.startfile(core.data_dir()) if hasattr(os, "startfile") else None)
@@ -841,7 +915,7 @@ def build_about(win):
     cl.addSpacing(12)
     col = QVBoxLayout()
     col.setSpacing(4)
-    col.addWidget(SubtitleLabel("صدانویس"))
+    col.addWidget(SubtitleLabel("تایپینو"))
     col.addWidget(BodyLabel(fa_digits(f"نسخهٔ {core.VERSION} — تبدیل گفتار فارسی به متن، کاملاً آفلاین")))
     col.addWidget(BodyLabel(f"سازنده: {core.AUTHOR}"))
     links = QHBoxLayout()
@@ -1041,7 +1115,7 @@ class WhatsNewDialog(MessageBoxBase):
         head.addWidget(TitleLabel("چه چیزی تازه است؟"))
         head.addStretch(1)
         self.viewLayout.addLayout(head)
-        self.viewLayout.addWidget(CaptionLabel(fa_digits(f"صدانویس نسخهٔ {version}")))
+        self.viewLayout.addWidget(CaptionLabel(fa_digits(f"تایپینو نسخهٔ {version}")))
         self.viewLayout.addSpacing(6)
         for line in core.CHANGELOG.get(version, ["بهبودهای کوچک و رفع اشکال"]):
             row = QHBoxLayout()
@@ -1067,7 +1141,7 @@ def build_update(win):
     top.addSpacing(8)
     col = QVBoxLayout()
     col.setSpacing(2)
-    win.upd_title = SubtitleLabel("صدانویس به‌روز است")
+    win.upd_title = SubtitleLabel("تایپینو به‌روز است")
     win.upd_sub = BodyLabel(fa_digits(f"نسخهٔ فعلی: {core.VERSION}"))
     col.addWidget(win.upd_title)
     col.addWidget(win.upd_sub)
@@ -1095,7 +1169,7 @@ def build_update(win):
     sw.setOffText("خاموش")
     sw.setChecked(cfg.get("check_updates", True))
     sw.checkedChanged.connect(lambda v: (cfg.__setitem__("check_updates", bool(v)), eng.save()))
-    c = SettingCard(emo("calendar"), "بررسی خودکار", "هر بار که صدانویس اجرا می‌شود، بی‌صدا نسخهٔ جدید را چک می‌کند")
+    c = SettingCard(emo("calendar"), "بررسی خودکار", "هر بار که تایپینو اجرا می‌شود، بی‌صدا نسخهٔ جدید را چک می‌کند")
     c.hBoxLayout.setContentsMargins(16, 0, 16, 0)
     c.iconLabel.setFixedSize(24, 24)
     c.hBoxLayout.addWidget(sw, 0, Qt.AlignVCenter)
@@ -1151,7 +1225,7 @@ def build_update(win):
             if silent:
                 win.badge_update()
         else:
-            win.upd_title.setText("صدانویس به‌روز است")
+            win.upd_title.setText("تایپینو به‌روز است")
             win.upd_sub.setText(fa_digits(f"نسخهٔ فعلی: {core.VERSION}  ·  آخرین بررسی: {time.strftime('%H:%M')}"))
             show("idle")
 
@@ -1174,7 +1248,7 @@ def build_update(win):
                 st["dl"] = None
                 if ok:
                     win.upd_title.setText("در حال نصب...")
-                    win.upd_bar_text.setText("صدانویس چند ثانیه بسته می‌شود و با نسخهٔ جدید دوباره باز می‌شود.")
+                    win.upd_bar_text.setText("تایپینو چند ثانیه بسته می‌شود و با نسخهٔ جدید دوباره باز می‌شود.")
                     show("installing")
                     win.upd_bar.setValue(1000)
                     QTimer.singleShot(1500, lambda: (core.apply_update(res), win.quit_app()))
@@ -1232,7 +1306,7 @@ class MainWindow(FluentWindow):
     def __init__(self, engine, tray_mode=False):
         super().__init__()
         self.engine = engine
-        self.setWindowTitle("صدانویس")
+        self.setWindowTitle("تایپینو")
         self.setWindowIcon(QIcon(core.resource("icon.ico")))
         self.resize(1000, 720)
         self.setMinimumWidth(820)
@@ -1327,7 +1401,7 @@ class MainWindow(FluentWindow):
         elif s == "busy":
             self.overlay.show_msg("در حال نوشتن...", STATE_COLOR["busy"])
         elif s == "loading":
-            self.overlay.show_msg("صدانویس در حال آماده شدن...", STATE_COLOR["loading"])
+            self.overlay.show_msg("تایپینو در حال آماده شدن...", STATE_COLOR["loading"])
         elif s == "ready" and self.overlay.isVisible() and not self.overlay.hide_timer.isActive():
             self.overlay.hide()
 
@@ -1347,10 +1421,10 @@ class MainWindow(FluentWindow):
             self.toast(item["text"], "success", 6000)
 
     def badge_update(self):
-        self.tray.showMessage("نسخهٔ جدید صدانویس آماده است",
+        self.tray.showMessage("نسخهٔ جدید تایپینو آماده است",
                               "داشبورد ← به‌روزرسانی ← دانلود و نصب", QSystemTrayIcon.Information, 6000)
         if self.isVisible():
-            InfoBar.info("", "نسخهٔ جدید صدانویس آماده است؛ از بخش «به‌روزرسانی» نصبش کن.",
+            InfoBar.info("", "نسخهٔ جدید تایپینو آماده است؛ از بخش «به‌روزرسانی» نصبش کن.",
                          duration=8000, position=InfoBarPosition.TOP, parent=self)
         self.pending_update_tab = True
 
@@ -1377,7 +1451,7 @@ class MainWindow(FluentWindow):
             if not self.engine.cfg.get("tray_hint_shown"):
                 self.engine.cfg["tray_hint_shown"] = True
                 self.engine.save()
-                self.tray.showMessage("صدانویس هنوز روشن است",
+                self.tray.showMessage("تایپینو هنوز روشن است",
                                       "کنار ساعت ویندوز منتظر کلید میانبر است. برای خروج، روی آیکون راست‌کلیک کن.",
                                       QSystemTrayIcon.Information, 5000)
             return
@@ -1438,7 +1512,7 @@ class Tray(QSystemTrayIcon):
     def refresh(self):
         s = self.win.engine.state
         self.setIcon(tray_icon(STATE_COLOR.get(s, "#8A8A8A")))
-        txt = f"صدانویس — {STATE_TEXT.get(s, s)}"
+        txt = f"تایپینو — {STATE_TEXT.get(s, s)}"
         if s == "ready":
             txt += f" ({key_label(self.win.engine.cfg['hotkey'])})"
         self.setToolTip(txt)

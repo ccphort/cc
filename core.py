@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""هستهٔ صدانویس: تنظیمات، مدل‌ها، ضبط، تبدیل گفتار، تایپ و دانلود مدل."""
+"""هستهٔ تایپینو: تنظیمات، مدل‌ها، ضبط، تبدیل گفتار، تایپ و دانلود مدل."""
 import hashlib
 import json
 import os
@@ -11,8 +11,8 @@ import traceback
 import urllib.request
 
 APP_NAME = "SedaNevis"
-APP_TITLE = "صدانویس"
-VERSION = "1.2.0"
+APP_TITLE = "تایپینو"
+VERSION = "1.3.0"
 SAMPLE_RATE = 16000
 AUTHOR = "محمد قاسمی"
 TELEGRAM = "https://t.me/ccphort"
@@ -90,6 +90,11 @@ DEFAULTS = {
 
 # نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
 CHANGELOG = {
+    "1.3.0": [
+        "✍️ اسم برنامه شد «تایپینو»",
+        "➡️ متن و آیکون منوی کناری راست‌چین شد",
+        "🌙 دکمهٔ کوچک روشن و تیره بالای صفحهٔ خانه؛ با یک کلیک عوض می‌شود",
+    ],
     "1.2.0": [
         "🧡 رنگ‌بندی تازهٔ مشکی و نارنجی، با امکان انتخاب رنگ‌های دیگر",
         "➡️ منو و همهٔ صفحه‌ها راست‌چین شدند",
@@ -798,7 +803,8 @@ try {{
 }} catch {{
   "$(Get-Date) update FAILED: $_" | Out-File -Append -Encoding utf8 $log
 }}
-if ('{exe}' -ne '') {{ Start-Process -FilePath '{exe}' }}
+$new = Join-Path '{target}' 'Typino.exe'
+if (Test-Path $new) {{ Start-Process -FilePath $new }} elseif ('{exe}' -ne '') {{ Start-Process -FilePath '{exe}' }}
 """
     with open(ps1, "w", encoding="utf-8-sig") as f:
         f.write(script)
