@@ -524,6 +524,7 @@ def build_settings(win):
 
     def card(group, icon, title, content, widget):
         c = SettingCard(icon, title, content)
+        c.hBoxLayout.setContentsMargins(16, 0, 16, 0)
         c.hBoxLayout.addWidget(widget, 0, Qt.AlignVCenter)
         c.hBoxLayout.addSpacing(16)
         group.addSettingCard(c)
@@ -851,6 +852,7 @@ def build_update(win):
     sw.setChecked(cfg.get("check_updates", True))
     sw.checkedChanged.connect(lambda v: (cfg.__setitem__("check_updates", bool(v)), eng.save()))
     c = SettingCard(FIF.SYNC, "بررسی خودکار", "هر بار که صدانویس اجرا می‌شود، بی‌صدا نسخهٔ جدید را چک می‌کند")
+    c.hBoxLayout.setContentsMargins(16, 0, 16, 0)
     c.hBoxLayout.addWidget(sw, 0, Qt.AlignVCenter)
     c.hBoxLayout.addSpacing(16)
     g.addSettingCard(c)

@@ -12,7 +12,7 @@ import urllib.request
 
 APP_NAME = "SedaNevis"
 APP_TITLE = "صدانویس"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 SAMPLE_RATE = 16000
 AUTHOR = "محمد قاسمی"
 TELEGRAM = "https://t.me/ccphort"
@@ -85,6 +85,10 @@ DEFAULTS = {
 
 # نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
 CHANGELOG = {
+    "1.1.1": [
+        "آیکون‌های صفحهٔ تنظیمات دیگر به لبهٔ کارت نچسبیده‌اند",
+        "اگر نسخهٔ جدید در یک زیرپوشه باز شود، مدل‌های پوشهٔ قبلی را هم پیدا می‌کند",
+    ],
     "1.1.0": [
         "داشبورد جدید با طراحی ویندوز ۱۱، حالت روشن، تیره و هماهنگ با ویندوز",
         "صفحهٔ خانه: وضعیت زنده، ضبط آزمایشی، کلمات امروز و تاریخچهٔ متن‌ها با کپی و حذف",
@@ -183,7 +187,9 @@ MODELS = {
 
 
 def model_dirs():
-    return [os.path.join(base_dir(), "models"), user_models_dir()]
+    # parent folder too: Windows "Extract All" often puts a new version in a subfolder
+    return [os.path.join(base_dir(), "models"), user_models_dir(),
+            os.path.join(os.path.dirname(base_dir()), "models")]
 
 
 def model_path(name):
