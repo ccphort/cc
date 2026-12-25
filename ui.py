@@ -10,7 +10,7 @@ import webbrowser
 from PySide6.QtCore import Qt, QObject, Signal, QTimer, QRectF, QSize, QUrl
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QPen, QBrush, QDesktopServices, QFont, QGuiApplication
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-                               QSystemTrayIcon, QFrame, QSizePolicy)
+                               QSystemTrayIcon, QFrame, QSizePolicy, QBoxLayout, QFileDialog)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 from qfluentwidgets import (FluentWindow, FluentIcon as FIF, NavigationItemPosition, ScrollArea,
@@ -20,7 +20,7 @@ from qfluentwidgets import (FluentWindow, FluentIcon as FIF, NavigationItemPosit
                             BodyLabel, CaptionLabel, StrongBodyLabel, ProgressBar, InfoBar,
                             InfoBarPosition, HyperlinkButton, IconWidget, setTheme, Theme,
                             setThemeColor, isDarkTheme, SystemTrayMenu, Action, MessageBox,
-                            qconfig, MessageBoxBase)
+                            qconfig, MessageBoxBase, LineEdit, SearchLineEdit)
 
 import core
 from core import log
@@ -58,6 +58,22 @@ def fmt_bytes(n):
     return f"{n / 1024 ** 2:.0f} مگ"
 
 
+ACCENTS = {"orange": ("نارنجی", "#FF7A1A"), "windows": ("رنگ ویندوز", None), "blue": ("آبی", "#0A84FF"),
+           "purple": ("بنفش", "#9B5DE5"), "green": ("سبز", "#2EB872"), "pink": ("صورتی", "#F25C9A")}
+
+
+def emo(name):
+    return QIcon(core.resource(f"emoji/{name}.png"))
+
+
+class Emoji(QLabel):
+    def __init__(self, name, size=32, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(size, size)
+        self.setPixmap(QIcon(core.resource(f"emoji/{name}.png")).pixmap(size, size))
+        self.setScaledContents(True)
+
+
 # ================================================================ engine
 class Engine(QObject):
     stateChanged = Signal(str)
@@ -67,10 +83,11 @@ class Engine(QObject):
     hotkeyChanged = Signal(str)
     _invoke = Signal(object)
 
-    def __init__(self, cfg, history):
+    def __init__(self, cfg, history, stats=None):
         super().__init__()
         self.cfg = cfg
         self.history = history
+        self.stats = stats or core.Stats()
         self.tr = core.Transcriber()
         self.rec = core.Recorder()
         self.state = "loading"
@@ -218,10 +235,12 @@ class Engine(QObject):
             try:
                 t0 = time.time()
                 text = self.tr.transcribe(audio, core.QUALITY_BEAM.get(self.cfg.get("quality"), 5),
-                                          self.cfg.get("persian_punct", True))
+                                          self.cfg.get("persian_punct", True), core.prompt_for(self.cfg))
+                text = core.postprocess(text, self.cfg)
                 secs = time.time() - t0
                 log(f"{len(audio) / core.SAMPLE_RATE:.1f}s audio -> {secs:.1f}s: {text}")
                 if text:
+                    self.stats.add(len(text.split()), len(audio) / core.SAMPLE_RATE)
                     if paste:
                         core.type_text(text + (" " if self.cfg.get("add_space", True) else ""))
                     item = {"text": text, "time": time.strftime("%Y-%m-%d %H:%M"),
@@ -267,7 +286,8 @@ class Overlay(QWidget):
         w = self.fontMetrics().horizontalAdvance(text) + 76
         self.resize(max(w, 220), 48)
         scr = QGuiApplication.primaryScreen().availableGeometry()
-        self.move(scr.center().x() - self.width() // 2, scr.bottom() - self.height() - 36)
+        y = scr.top() + 36 if self.engine.cfg.get("overlay_pos") == "top" else scr.bottom() - self.height() - 36
+        self.move(scr.center().x() - self.width() // 2, y)
         self.show()
         self.raise_()
         self.update()
@@ -332,7 +352,7 @@ class StatusDot(QWidget):
         FIF.MICROPHONE.icon(color=QColor("white")).paint(p, 18, 18, 20, 20)
 
 
-def page_shell(name, title):
+def page_shell(name, title, emoji=None):
     """A scrollable page with a big title; returns (scroll_area, layout)."""
     area = ScrollArea()
     area.setObjectName(name)
@@ -343,7 +363,13 @@ def page_shell(name, title):
     lay = QVBoxLayout(inner)
     lay.setContentsMargins(36, 28, 36, 28)
     lay.setSpacing(14)
-    lay.addWidget(TitleLabel(title))
+    head = QHBoxLayout()
+    head.setSpacing(12)
+    if emoji:
+        head.addWidget(Emoji(emoji, 40))
+    head.addWidget(TitleLabel(title))
+    head.addStretch(1)
+    lay.addLayout(head)
     area.setWidget(inner)
     area.setLayoutDirection(Qt.RightToLeft)
     area.enableTransparentBackground() if hasattr(area, "enableTransparentBackground") else None
@@ -355,8 +381,9 @@ class StatCard(SimpleCardWidget):
         super().__init__()
         lay = QHBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
-        iw = IconWidget(icon)
-        iw.setFixedSize(22, 22)
+        iw = Emoji(icon, 34) if isinstance(icon, str) else IconWidget(icon)
+        if not isinstance(icon, str):
+            iw.setFixedSize(22, 22)
         lay.addWidget(iw)
         lay.addSpacing(10)
         col = QVBoxLayout()
@@ -404,7 +431,7 @@ class HistoryCard(CardWidget):
 # ================================================================ pages
 def build_home(win):
     eng = win.engine
-    area, lay = page_shell("home", "صدانویس")
+    area, lay = page_shell("home", "صدانویس", "studio_microphone")
 
     # status card
     card = CardWidget()
@@ -430,17 +457,24 @@ def build_home(win):
     # stats
     row = QHBoxLayout()
     row.setSpacing(12)
-    win.stat_model = StatCard(FIF.ROBOT, "مدل فعال", "—")
-    win.stat_key = StatCard(FIF.TAG, "کلید میانبر", key_label(eng.cfg["hotkey"]))
-    win.stat_words = StatCard(FIF.EDIT, "کلمات امروز", fa_digits(eng.history.words_today()))
+    win.stat_model = StatCard("robot", "مدل فعال", "—")
+    win.stat_key = StatCard("keyboard", "کلید میانبر", key_label(eng.cfg["hotkey"]))
+    win.stat_words = StatCard("fire", "کلمات امروز", fa_digits(eng.stats.today()))
     for w in (win.stat_model, win.stat_key, win.stat_words):
         row.addWidget(w)
     lay.addLayout(row)
 
     # history header
     hh = QHBoxLayout()
+    hh.addWidget(Emoji("card_index_dividers", 26))
     hh.addWidget(SubtitleLabel("تاریخچه"))
     hh.addStretch(1)
+    search = SearchLineEdit()
+    search.setPlaceholderText("جست‌وجو در متن‌ها...")
+    search.setFixedWidth(240)
+    hh.addWidget(search)
+    export_btn = TransparentPushButton(FIF.SAVE, "ذخیره در فایل")
+    hh.addWidget(export_btn)
     clear_btn = TransparentPushButton(FIF.DELETE, "پاک کردن همه")
     hh.addWidget(clear_btn)
     lay.addSpacing(6)
@@ -466,8 +500,20 @@ def build_home(win):
         refresh_empty()
 
     def refresh_empty():
-        win.hist_empty.setVisible(win.hist_box.count() == 0)
-        win.stat_words.set_value(fa_digits(eng.history.words_today()))
+        q = search.text().strip()
+        shown = 0
+        for i in range(win.hist_box.count()):
+            w = win.hist_box.itemAt(i).widget()
+            if w:
+                vis = not q or q in w.item["text"]
+                w.setVisible(vis)
+                shown += vis
+        win.hist_empty.setText("چیزی پیدا نشد." if q else
+                               "هنوز چیزی ننوشتی. کلید میانبر را نگه دار و حرف بزن؛ هر چه بگویی اینجا هم می‌ماند.")
+        win.hist_empty.setVisible(shown == 0)
+        win.stat_words.set_value(fa_digits(eng.stats.today()))
+        if hasattr(win, "refresh_stats"):
+            win.refresh_stats()
 
     def add_card(item, top=True):
         c = HistoryCard(item, copy_item, delete_card)
@@ -495,7 +541,21 @@ def build_home(win):
                     w.deleteLater()
             refresh_empty()
 
+    def export_all():
+        if not eng.history.items:
+            win.toast("تاریخچه خالی است", "warning", 2000)
+            return
+        default = os.path.join(os.path.expanduser("~"), "Documents", f"SedaNevis-{time.strftime('%Y-%m-%d')}.txt")
+        path, _ = QFileDialog.getSaveFileName(win, "ذخیرهٔ تاریخچه", default, "Text (*.txt)")
+        if path:
+            with open(path, "w", encoding="utf-8-sig") as f:
+                for it in reversed(eng.history.items):
+                    f.write(f"[{it['time']}]\n{it['text']}\n\n")
+            win.toast("ذخیره شد", "success", 2500)
+
     clear_btn.clicked.connect(clear_all)
+    export_btn.clicked.connect(export_all)
+    search.textChanged.connect(lambda _t: refresh_empty())
     for it in eng.history.items[:60]:
         add_card(it, top=False)
     refresh_empty()
@@ -506,7 +566,7 @@ def build_home(win):
 def build_settings(win):
     eng = win.engine
     cfg = eng.cfg
-    area, lay = page_shell("settings", "تنظیمات")
+    area, lay = page_shell("settings", "تنظیمات", "gear")
 
     def switch(card_parent, key, on_change=None):
         sw = SwitchButton()
@@ -523,7 +583,8 @@ def build_settings(win):
         return sw
 
     def card(group, icon, title, content, widget):
-        c = SettingCard(icon, title, content)
+        c = SettingCard(emo(icon) if isinstance(icon, str) else icon, title, content)
+        c.iconLabel.setFixedSize(24, 24)
         c.hBoxLayout.setContentsMargins(16, 0, 16, 0)
         c.hBoxLayout.addWidget(widget, 0, Qt.AlignVCenter)
         c.hBoxLayout.addSpacing(16)
@@ -554,14 +615,14 @@ def build_settings(win):
             win.toast(f"کلید جدید: {key_label(name)}", "success", 2000)
         eng.capture_hotkey(done)
     win.hotkey_btn.clicked.connect(change_key)
-    card(g, FIF.TAG, "کلید میانبر", "روی دکمه بزن و کلید دلخواه را فشار بده (Esc = بی‌خیال)", win.hotkey_btn)
+    card(g, "keyboard", "کلید میانبر", "روی دکمه بزن و کلید دلخواه را فشار بده (Esc = بی‌خیال)", win.hotkey_btn)
 
     def set_mode(m):
         cfg["mode"] = m
         eng.save()
         eng.bind_hotkey()
         win.refresh_status()
-    card(g, FIF.MICROPHONE, "حالت ضبط", "برای متن‌های طولانی حالت دوم راحت‌تر است",
+    card(g, "microphone", "حالت ضبط", "برای متن‌های طولانی حالت دوم راحت‌تر است",
          combo(MODE_TEXT, cfg["mode"], set_mode, 280))
 
     mic_row = QWidget()
@@ -586,18 +647,23 @@ def build_settings(win):
     fill_mics()
     mic_cb.currentIndexChanged.connect(lambda i: (cfg.__setitem__("mic", mic_cb._names[i]), eng.save()))
     refresh.clicked.connect(fill_mics)
-    card(g, FIF.VOLUME, "میکروفون", "اگر چند میکروفون داری، اینجا انتخاب کن", mic_row)
-    card(g, FIF.SPEAKERS, "صدای شروع و پایان", "یک بوق کوتاه موقع شروع و پایان ضبط", switch(None, "play_sounds"))
+    card(g, "studio_microphone", "میکروفون", "اگر چند میکروفون داری، اینجا انتخاب کن", mic_row)
+    card(g, "speaker_high_volume", "صدای شروع و پایان", "یک بوق کوتاه موقع شروع و پایان ضبط", switch(None, "play_sounds"))
     lay.addWidget(g)
 
     # ---- text
     g = SettingCardGroup("متن")
-    card(g, FIF.SPEED_HIGH, "سرعت یا دقت", "«دقیق» بهترین نتیجه را می‌دهد؛ «سریع» زودتر می‌نویسد",
+    card(g, "high_voltage", "سرعت یا دقت", "«دقیق» بهترین نتیجه را می‌دهد؛ «سریع» زودتر می‌نویسد",
          combo(QUALITY_TEXT, cfg.get("quality", "accurate"),
                lambda q: (cfg.__setitem__("quality", q), eng.save())))
-    card(g, FIF.ALIGNMENT, "فاصله بعد از هر جمله", "جمله‌های پشت سر هم به هم نمی‌چسبند", switch(None, "add_space"))
-    card(g, FIF.LANGUAGE, "علامت‌های فارسی", "تبدیل , ? ; به ، ؟ ؛ و ي/ك عربی به ی/ک فارسی", switch(None, "persian_punct"))
-    card(g, FIF.HISTORY, "نگه داشتن تاریخچه", "متن‌ها فقط روی همین کامپیوتر ذخیره می‌شوند", switch(None, "keep_history"))
+    card(g, "memo", "فاصله بعد از هر جمله", "جمله‌های پشت سر هم به هم نمی‌چسبند", switch(None, "add_space"))
+    card(g, "writing_hand", "علامت‌های فارسی", "تبدیل , ? ; به ، ؟ ؛ و ي/ك عربی به ی/ک فارسی", switch(None, "persian_punct"))
+    card(g, "card_index_dividers", "نگه داشتن تاریخچه", "متن‌ها فقط روی همین کامپیوتر ذخیره می‌شوند", switch(None, "keep_history"))
+    card(g, "speech_balloon", "فرمان صوتی", "بگو «نقطه»، «ویرگول»، «علامت سوال»، «علامت تعجب»، «دو نقطه» یا «خط بعد»",
+         switch(None, "voice_commands"))
+    card(g, "bullseye", "ارقام", "عددها با ارقام فارسی نوشته شوند یا انگلیسی",
+         combo({"persian": "فارسی (۱۲۳)", "english": "انگلیسی (123)"}, cfg.get("digits", "persian"),
+               lambda d: (cfg.__setitem__("digits", d), eng.save())))
     lay.addWidget(g)
 
     # ---- appearance
@@ -607,9 +673,18 @@ def build_settings(win):
         cfg["theme"] = t
         eng.save()
         apply_theme(cfg)
-    card(g, FIF.PALETTE, "حالت نمایش", "روشن، تیره یا هماهنگ با ویندوز",
+    card(g, "artist_palette", "حالت نمایش", "روشن، تیره یا هماهنگ با ویندوز",
          combo(THEME_TEXT, cfg.get("theme", "auto"), set_theme))
-    card(g, FIF.VIEW, "پیام شناور روی صفحه", "نمایش وضعیت پایین صفحه موقع ضبط و نوشتن", switch(None, "show_overlay"))
+    def set_accent(a):
+        cfg["accent"] = a
+        eng.save()
+        apply_theme(cfg)
+    card(g, "sparkles", "رنگ اصلی", "رنگ دکمه‌ها و جزئیات برنامه",
+         combo({k: v[0] for k, v in ACCENTS.items()}, cfg.get("accent", "orange"), set_accent))
+    card(g, "speech_balloon", "پیام شناور روی صفحه", "نمایش وضعیت موقع ضبط و نوشتن", switch(None, "show_overlay"))
+    card(g, "light_bulb", "جای پیام شناور", "پایین یا بالای صفحه",
+         combo({"bottom": "پایین صفحه", "top": "بالای صفحه"}, cfg.get("overlay_pos", "bottom"),
+               lambda v: (cfg.__setitem__("overlay_pos", v), eng.save())))
     lay.addWidget(g)
 
     # ---- system
@@ -619,12 +694,12 @@ def build_settings(win):
     auto.setOffText("خاموش")
     auto.setChecked(core.autostart_enabled())
     auto.checkedChanged.connect(lambda v: core.set_autostart(bool(v)))
-    card(g, FIF.POWER_BUTTON, "اجرا همراه با ویندوز", "بی‌صدا کنار ساعت اجرا می‌شود", auto)
-    card(g, FIF.HIDE, "بستن پنجره = رفتن کنار ساعت", "با بستن داشبورد، صدانویس همچنان کار می‌کند",
+    card(g, "rocket", "اجرا همراه با ویندوز", "بی‌صدا کنار ساعت اجرا می‌شود", auto)
+    card(g, "laptop", "بستن پنجره = رفتن کنار ساعت", "با بستن داشبورد، صدانویس همچنان کار می‌کند",
          switch(None, "close_to_tray"))
     folder = PushButton(FIF.FOLDER, "باز کردن")
     folder.clicked.connect(lambda: os.startfile(core.data_dir()) if hasattr(os, "startfile") else None)
-    card(g, FIF.DEVELOPER_TOOLS, "پوشهٔ تنظیمات و گزارش خطا", core.data_dir(), folder)
+    card(g, "package", "پوشهٔ تنظیمات و گزارش خطا", core.data_dir(), folder)
     lay.addWidget(g)
     lay.addStretch(1)
     return area
@@ -640,9 +715,7 @@ class ModelCard(CardWidget):
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(8)
         top = QHBoxLayout()
-        iw = IconWidget(FIF.ROBOT)
-        iw.setFixedSize(28, 28)
-        top.addWidget(iw)
+        top.addWidget(Emoji("high_voltage" if name == "large-v3-turbo" else "brain", 44))
         top.addSpacing(8)
         col = QVBoxLayout()
         col.setSpacing(2)
@@ -745,7 +818,7 @@ class ModelCard(CardWidget):
 
 
 def build_models(win):
-    area, lay = page_shell("models", "مدل‌ها")
+    area, lay = page_shell("models", "مدل‌ها", "robot")
     note = BodyLabel("همهٔ مدل‌ها روی خود کامپیوتر اجرا می‌شوند و صدایت جایی فرستاده نمی‌شود. "
                      "دانلود قابل توقف است و دفعهٔ بعد از همان‌جا ادامه پیدا می‌کند.")
     note.setWordWrap(True)
@@ -758,7 +831,7 @@ def build_models(win):
 
 
 def build_about(win):
-    area, lay = page_shell("about", "درباره")
+    area, lay = page_shell("about", "درباره", "information")
     card = CardWidget()
     cl = QHBoxLayout(card)
     cl.setContentsMargins(20, 20, 20, 20)
@@ -779,10 +852,182 @@ def build_about(win):
     cl.addLayout(col, 1)
     lay.addWidget(card)
     credits = CaptionLabel("موتور تبدیل گفتار: OpenAI Whisper و faster-whisper (MIT) — "
-                           "رابط کاربری: Qt و QFluentWidgets (GPLv3)")
+                           "رابط کاربری: Qt و QFluentWidgets (GPLv3) — ایموجی‌ها: Microsoft Fluent Emoji (MIT)")
     credits.setWordWrap(True)
     lay.addWidget(credits)
     lay.addStretch(1)
+    return area
+
+
+class BarChart(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.data = []
+        self.setMinimumHeight(190)
+
+    def set_data(self, data):
+        self.data = data
+        self.update()
+
+    def paintEvent(self, _e):
+        from qfluentwidgets import themeColor
+        DAYS = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنج‌شنبه", "جمعه", "شنبه", "یکشنبه"]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if not self.data:
+            return
+        dark = isDarkTheme()
+        txt = QColor(220, 220, 220) if dark else QColor(60, 60, 60)
+        grid = QColor(255, 255, 255, 18) if dark else QColor(0, 0, 0, 14)
+        w, h = self.width(), self.height()
+        top, bottom = 22, 30
+        mx = max(1, max(v for _d, v in self.data))
+        n = len(self.data)
+        slot = w / n
+        bw = min(46, slot * 0.55)
+        p.setPen(QPen(grid, 1))
+        for i in range(4):
+            y = top + (h - top - bottom) * i / 3
+            p.drawLine(0, int(y), w, int(y))
+        f = p.font()
+        f.setPointSizeF(8.5)
+        p.setFont(f)
+        acc = themeColor()
+        for i, (d, v) in enumerate(reversed(self.data)):   # right-to-left: today on the right
+            idx = n - 1 - i
+            x = w - (i + 1) * slot + (slot - bw) / 2
+            bh = (h - top - bottom) * v / mx
+            c = QColor(acc)
+            if idx != n - 1:
+                c.setAlpha(150)
+            p.setPen(Qt.NoPen)
+            p.setBrush(c)
+            p.drawRoundedRect(QRectF(x, h - bottom - max(bh, 3), bw, max(bh, 3)), 6, 6)
+            p.setPen(txt)
+            label = "امروز" if idx == n - 1 else DAYS[d.weekday()]
+            p.drawText(QRectF(x - 20, h - bottom + 6, bw + 40, 20), Qt.AlignHCenter, label)
+            if v:
+                p.drawText(QRectF(x - 20, h - bottom - bh - 20, bw + 40, 18), Qt.AlignHCenter, fa_digits(v))
+
+
+def build_stats(win):
+    eng = win.engine
+    area, lay = page_shell("stats", "آمار", "bar_chart")
+    row1 = QHBoxLayout()
+    row1.setSpacing(12)
+    c_total = StatCard("trophy", "همهٔ کلمات", "۰")
+    c_saved = StatCard("stopwatch", "زمان صرفه‌جویی‌شده", "۰")
+    row2 = QHBoxLayout()
+    row2.setSpacing(12)
+    c_streak = StatCard("fire", "روزهای پیاپی", "۰")
+    c_count = StatCard("microphone", "دفعات ضبط", "۰")
+    row1.addWidget(c_total)
+    row1.addWidget(c_saved)
+    row2.addWidget(c_streak)
+    row2.addWidget(c_count)
+    lay.addLayout(row1)
+    lay.addLayout(row2)
+    chart_card = CardWidget()
+    cl = QVBoxLayout(chart_card)
+    cl.setContentsMargins(20, 16, 20, 16)
+    head = QHBoxLayout()
+    head.addWidget(Emoji("calendar", 26))
+    head.addWidget(SubtitleLabel("هفت روز گذشته"))
+    head.addStretch(1)
+    cl.addLayout(head)
+    chart = BarChart()
+    cl.addWidget(chart)
+    lay.addWidget(chart_card)
+    tip = CaptionLabel(f"زمان صرفه‌جویی‌شده با فرض تایپ {fa_digits(core.TYPING_WPM)} کلمه در دقیقه حساب می‌شود.")
+    tip.setWordWrap(True)
+    lay.addWidget(tip)
+    lay.addStretch(1)
+
+    def refresh():
+        st = eng.stats
+        c_total.set_value(fa_digits(f"{st.total('words'):,}".replace(",", "٬")))
+        m = st.saved_minutes()
+        c_saved.set_value(fa_digits(f"{int(m // 60)} ساعت و {int(m % 60)} دقیقه" if m >= 60 else f"{int(m)} دقیقه"))
+        c_streak.set_value(fa_digits(f"{st.streak()} روز"))
+        c_count.set_value(fa_digits(st.total("count")))
+        chart.set_data(st.last7())
+    win.refresh_stats = refresh
+    refresh()
+    return area
+
+
+def build_dictionary(win):
+    eng = win.engine
+    cfg = eng.cfg
+    area, lay = page_shell("dictionary", "واژه‌نامه", "books")
+    note = BodyLabel("اسم‌ها و کلمه‌هایی را که درست نوشته نمی‌شوند اینجا اضافه کن. ستون دوم به مدل هم معرفی می‌شود تا "
+                     "از اول درست بشنود؛ اگر باز اشتباه نوشت، اشتباهش را در ستون اول بنویس تا خودکار درست شود.")
+    note.setWordWrap(True)
+    lay.addWidget(note)
+    form = CardWidget()
+    fl = QHBoxLayout(form)
+    fl.setContentsMargins(16, 14, 16, 14)
+    to_ed = LineEdit()
+    to_ed.setPlaceholderText("درستش (مثلاً: محمد قاسمی)")
+    from_ed = LineEdit()
+    from_ed.setPlaceholderText("اشتباهی که می‌نویسد (اختیاری)")
+    add_btn = PrimaryPushButton(FIF.ADD if hasattr(FIF, "ADD") else FIF.ACCEPT, "افزودن")
+    fl.addWidget(to_ed, 1)
+    fl.addWidget(from_ed, 1)
+    fl.addWidget(add_btn)
+    lay.addWidget(form)
+    box = QVBoxLayout()
+    box.setSpacing(6)
+    lay.addLayout(box)
+    empty = CaptionLabel("هنوز کلمه‌ای اضافه نکردی.")
+    lay.addWidget(empty)
+    lay.addStretch(1)
+
+    def render():
+        while box.count():
+            w = box.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        for e in cfg.get("dictionary", []):
+            c = SimpleCardWidget()
+            h = QHBoxLayout(c)
+            h.setContentsMargins(16, 10, 10, 10)
+            h.addWidget(Emoji("check_mark_button", 20))
+            h.addSpacing(6)
+            h.addWidget(StrongBodyLabel(e["to"]))
+            if e.get("from"):
+                cap = CaptionLabel(f"به جای «{e['from']}»")
+                h.addSpacing(10)
+                h.addWidget(cap)
+            h.addStretch(1)
+            b = TransparentToolButton(FIF.DELETE)
+            b.clicked.connect(lambda _=False, e=e: remove(e))
+            h.addWidget(b)
+            box.addWidget(c)
+        empty.setVisible(not cfg.get("dictionary"))
+
+    def add():
+        to, fr = to_ed.text().strip(), from_ed.text().strip()
+        if not to:
+            to_ed.setFocus()
+            return
+        cfg.setdefault("dictionary", []).append({"from": fr, "to": to})
+        eng.save()
+        to_ed.clear()
+        from_ed.clear()
+        render()
+        win.toast("اضافه شد", "success", 1500)
+
+    def remove(e):
+        if e in cfg.get("dictionary", []):
+            cfg["dictionary"].remove(e)
+            eng.save()
+        render()
+
+    add_btn.clicked.connect(add)
+    to_ed.returnPressed.connect(add)
+    from_ed.returnPressed.connect(add)
+    render()
     return area
 
 
@@ -790,15 +1035,16 @@ class WhatsNewDialog(MessageBoxBase):
     def __init__(self, parent, version):
         super().__init__(parent)
         self.widget.setLayoutDirection(Qt.RightToLeft)
-        self.viewLayout.addWidget(TitleLabel("چه چیزی تازه است؟"))
+        head = QHBoxLayout()
+        head.addWidget(Emoji("party_popper", 44))
+        head.addSpacing(8)
+        head.addWidget(TitleLabel("چه چیزی تازه است؟"))
+        head.addStretch(1)
+        self.viewLayout.addLayout(head)
         self.viewLayout.addWidget(CaptionLabel(fa_digits(f"صدانویس نسخهٔ {version}")))
         self.viewLayout.addSpacing(6)
         for line in core.CHANGELOG.get(version, ["بهبودهای کوچک و رفع اشکال"]):
             row = QHBoxLayout()
-            iw = IconWidget(FIF.ACCEPT)
-            iw.setFixedSize(16, 16)
-            row.addWidget(iw, 0, Qt.AlignTop)
-            row.addSpacing(6)
             lb = BodyLabel(line)
             lb.setWordWrap(True)
             row.addWidget(lb, 1)
@@ -811,15 +1057,13 @@ class WhatsNewDialog(MessageBoxBase):
 def build_update(win):
     eng = win.engine
     cfg = eng.cfg
-    area, lay = page_shell("update", "به‌روزرسانی")
+    area, lay = page_shell("update", "به‌روزرسانی", "counterclockwise_arrows_button")
     card = CardWidget()
     cl = QVBoxLayout(card)
     cl.setContentsMargins(20, 18, 20, 18)
     cl.setSpacing(8)
     top = QHBoxLayout()
-    iw = IconWidget(FIF.UPDATE)
-    iw.setFixedSize(28, 28)
-    top.addWidget(iw)
+    top.addWidget(Emoji("package", 44))
     top.addSpacing(8)
     col = QVBoxLayout()
     col.setSpacing(2)
@@ -851,8 +1095,9 @@ def build_update(win):
     sw.setOffText("خاموش")
     sw.setChecked(cfg.get("check_updates", True))
     sw.checkedChanged.connect(lambda v: (cfg.__setitem__("check_updates", bool(v)), eng.save()))
-    c = SettingCard(FIF.SYNC, "بررسی خودکار", "هر بار که صدانویس اجرا می‌شود، بی‌صدا نسخهٔ جدید را چک می‌کند")
+    c = SettingCard(emo("calendar"), "بررسی خودکار", "هر بار که صدانویس اجرا می‌شود، بی‌صدا نسخهٔ جدید را چک می‌کند")
     c.hBoxLayout.setContentsMargins(16, 0, 16, 0)
+    c.iconLabel.setFixedSize(24, 24)
     c.hBoxLayout.addWidget(sw, 0, Qt.AlignVCenter)
     c.hBoxLayout.addSpacing(16)
     g.addSettingCard(c)
@@ -965,18 +1210,21 @@ def build_update(win):
 
 # ================================================================ theme
 def apply_theme(cfg):
-    t = cfg.get("theme", "auto")
+    t = cfg.get("theme", "dark")
     setTheme({"light": Theme.LIGHT, "dark": Theme.DARK}.get(t, Theme.AUTO), lazy=True)
-    try:
-        if sys.platform == "win32":
-            from qframelesswindow.utils import getSystemAccentColor
-            c = getSystemAccentColor()
-            if c.isValid():
-                setThemeColor(c)
-                return
-    except Exception:
-        pass
-    setThemeColor("#0067C0")
+    color = ACCENTS.get(cfg.get("accent", "orange"), ACCENTS["orange"])[1]
+    if color is None:
+        try:
+            if sys.platform == "win32":
+                from qframelesswindow.utils import getSystemAccentColor
+                c = getSystemAccentColor()
+                if c.isValid():
+                    setThemeColor(c)
+                    return
+        except Exception:
+            pass
+        color = "#0067C0"
+    setThemeColor(color)
 
 
 # ================================================================ main window
@@ -990,17 +1238,36 @@ class MainWindow(FluentWindow):
         self.setMinimumWidth(820)
 
         self.home = build_home(self)
+        self.stats_page = build_stats(self)
+        self.dict_page = build_dictionary(self)
         self.settings = build_settings(self)
         self.models = build_models(self)
         self.about = build_about(self)
         self.update_page = build_update(self)
-        self.addSubInterface(self.home, FIF.HOME, "خانه")
-        self.addSubInterface(self.models, FIF.ROBOT, "مدل‌ها")
-        self.addSubInterface(self.update_page, FIF.UPDATE, "به‌روزرسانی", NavigationItemPosition.BOTTOM)
-        self.addSubInterface(self.settings, FIF.SETTING, "تنظیمات", NavigationItemPosition.BOTTOM)
-        self.addSubInterface(self.about, FIF.INFO, "درباره", NavigationItemPosition.BOTTOM)
-        self.navigationInterface.setExpandWidth(220)
+        self.addSubInterface(self.home, emo("house"), "خانه")
+        self.addSubInterface(self.stats_page, emo("bar_chart"), "آمار")
+        self.addSubInterface(self.dict_page, emo("books"), "واژه‌نامه")
+        self.addSubInterface(self.models, emo("robot"), "مدل‌ها")
+        self.addSubInterface(self.update_page, emo("counterclockwise_arrows_button"), "به‌روزرسانی",
+                             NavigationItemPosition.BOTTOM)
+        self.addSubInterface(self.settings, emo("gear"), "تنظیمات", NavigationItemPosition.BOTTOM)
+        self.addSubInterface(self.about, emo("information"), "درباره", NavigationItemPosition.BOTTOM)
+        # Persian layout: navigation on the right, always open like Windows 11 Settings
+        self.hBoxLayout.setDirection(QBoxLayout.RightToLeft)
+        self.navigationInterface.setLayoutDirection(Qt.RightToLeft)
+        self.navigationInterface.setExpandWidth(210)
         self.navigationInterface.setReturnButtonVisible(False)
+        self.navigationInterface.setMenuButtonVisible(False)
+        self.navigationInterface.setCollapsible(False)
+        try:
+            self.navigationInterface.panel.vBoxLayout.setContentsMargins(0, 48, 0, 5)
+        except Exception:
+            pass
+        try:
+            self.setMicaEffectEnabled(False)
+        except Exception:
+            pass
+        self.setCustomBackgroundColor(QColor("#F3F3F3"), QColor("#0C0C0C"))
 
         self.overlay = Overlay(engine)
         engine.stateChanged.connect(self.on_state)
@@ -1072,6 +1339,8 @@ class MainWindow(FluentWindow):
 
     def on_transcribed(self, item, pasted):
         self.overlay.hide()
+        self.refresh_stats()
+        self.stat_words.set_value(fa_digits(self.engine.stats.today()))
         if self.engine.cfg.get("keep_history", True):
             self.add_history_card(item)
         if not pasted:
@@ -1197,25 +1466,25 @@ def run(tray_mode=False, ui_selftest=None):
 
     cfg = core.load_config()
     apply_theme(cfg)
-    engine = Engine(cfg, core.History())
+    engine = Engine(cfg, core.History(), core.Stats())
     win = MainWindow(engine, tray_mode)
 
     if ui_selftest:
         win.show()
         def snap():
-            for page in (win.home, win.settings, win.models, win.about, win.update_page):
+            for page in (win.home, win.stats_page, win.dict_page, win.settings, win.models, win.about, win.update_page):
                 win.switchTo(page)
                 t = time.time()
                 while time.time() - t < 0.8:
                     app.processEvents()
                 win.grab().save(f"{ui_selftest}-{page.objectName()}.png")
-            setTheme(Theme.DARK)
+            setTheme(Theme.LIGHT)
             app.processEvents()
             win.switchTo(win.home)
             t = time.time()
             while time.time() - t < 0.8:
                 app.processEvents()
-            win.grab().save(f"{ui_selftest}-home-dark.png")
+            win.grab().save(f"{ui_selftest}-home-light.png")
             dlg = WhatsNewDialog(win, core.VERSION)
             dlg.show()
             t = time.time()

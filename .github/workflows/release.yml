@@ -54,6 +54,7 @@ jobs:
             --collect-all qframelesswindow `
             --hidden-import win32api --hidden-import win32gui --hidden-import win32con `
             --add-data "icon.ico;." `
+            --add-data "emoji;emoji" `
             --exclude-module tkinter `
             seda_nevis.py
           copy "README-FA.txt" "dist\SedaNevis\راهنما.txt"

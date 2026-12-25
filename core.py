@@ -12,7 +12,7 @@ import urllib.request
 
 APP_NAME = "SedaNevis"
 APP_TITLE = "صدانویس"
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 SAMPLE_RATE = 16000
 AUTHOR = "محمد قاسمی"
 TELEGRAM = "https://t.me/ccphort"
@@ -75,7 +75,12 @@ DEFAULTS = {
     "play_sounds": True,
     "persian_punct": True,
     "keep_history": True,
-    "theme": "auto",           # auto | light | dark
+    "theme": "dark",           # auto | light | dark
+    "accent": "orange",        # orange | windows | blue | purple | green | pink
+    "voice_commands": True,
+    "digits": "persian",       # persian | english
+    "overlay_pos": "bottom",   # bottom | top
+    "dictionary": [],          # [{"from": "...", "to": "..."}]
     "mic": "",                 # device name, "" = Windows default
     "close_to_tray": True,
     "tray_hint_shown": False,
@@ -85,6 +90,16 @@ DEFAULTS = {
 
 # نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
 CHANGELOG = {
+    "1.2.0": [
+        "🧡 رنگ‌بندی تازهٔ مشکی و نارنجی، با امکان انتخاب رنگ‌های دیگر",
+        "➡️ منو و همهٔ صفحه‌ها راست‌چین شدند",
+        "✨ ایموجی‌های سه‌بعدی ویندوز ۱۱ در سراسر برنامه",
+        "🗣️ فرمان صوتی: بگو «نقطه»، «ویرگول»، «علامت سوال» یا «خط بعد»",
+        "📚 واژه‌نامهٔ شخصی برای اسم‌ها و کلمه‌هایی که درست نوشته نمی‌شوند",
+        "📊 صفحهٔ آمار: کلمات، زمان صرفه‌جویی‌شده، روزهای پیاپی و نمودار هفت روز",
+        "🔎 جست‌وجو در تاریخچه و ذخیرهٔ همهٔ متن‌ها در یک فایل",
+        "🔢 انتخاب ارقام فارسی یا انگلیسی، و جای پیام شناور (بالا یا پایین)",
+    ],
     "1.1.1": [
         "آیکون‌های صفحهٔ تنظیمات دیگر به لبهٔ کارت نچسبیده‌اند",
         "اگر نسخهٔ جدید در یک زیرپوشه باز شود، مدل‌های پوشهٔ قبلی را هم پیدا می‌کند",
@@ -110,6 +125,8 @@ def load_config():
     except Exception:
         pass
     # v1.0 kept beam_size directly
+    if not cfg.get("v12_migrated"):
+        cfg["theme"], cfg["accent"], cfg["v12_migrated"] = "dark", "orange", True
     if "beam_size" in cfg:
         b = cfg.pop("beam_size")
         cfg["quality"] = "fast" if b <= 1 else ("balanced" if b <= 3 else "accurate")
@@ -169,6 +186,106 @@ class History:
     def words_today(self):
         today = time.strftime("%Y-%m-%d")
         return sum(len(i["text"].split()) for i in self.items if i["time"].startswith(today))
+
+
+# ---------------------------------------------------------------- stats
+STATS_PATH = os.path.join(data_dir(), "stats.json")
+TYPING_WPM = 30   # average Persian typing speed used for "time saved"
+
+
+class Stats:
+    def __init__(self):
+        try:
+            with open(STATS_PATH, encoding="utf-8") as f:
+                self.days = json.load(f)
+        except Exception:
+            self.days = {}
+        self.lock = threading.Lock()
+
+    def add(self, words, audio_secs):
+        day = time.strftime("%Y-%m-%d")
+        with self.lock:
+            d = self.days.setdefault(day, {"words": 0, "audio": 0.0, "count": 0})
+            d["words"] += words
+            d["audio"] = round(d["audio"] + audio_secs, 1)
+            d["count"] += 1
+            try:
+                with open(STATS_PATH, "w", encoding="utf-8") as f:
+                    json.dump(self.days, f)
+            except Exception as e:
+                log(f"stats save: {e}")
+
+    def total(self, key):
+        return sum(d.get(key, 0) for d in self.days.values())
+
+    def today(self, key="words"):
+        return self.days.get(time.strftime("%Y-%m-%d"), {}).get(key, 0)
+
+    def saved_minutes(self):
+        return max(0.0, self.total("words") / TYPING_WPM - self.total("audio") / 60)
+
+    def streak(self):
+        import datetime
+        n, day = 0, datetime.date.today()
+        if day.isoformat() not in self.days:
+            day -= datetime.timedelta(days=1)
+        while day.isoformat() in self.days:
+            n += 1
+            day -= datetime.timedelta(days=1)
+        return n
+
+    def last7(self):
+        import datetime
+        today = datetime.date.today()
+        out = []
+        for i in range(6, -1, -1):
+            d = today - datetime.timedelta(days=i)
+            out.append((d, self.days.get(d.isoformat(), {}).get("words", 0)))
+        return out
+
+
+# ---------------------------------------------------------------- post-processing
+VOICE_COMMANDS = [
+    (("علامت سوال", "علامت سؤال"), "؟"),
+    (("علامت تعجب",), "!"),
+    (("دو نقطه",), ":"),
+    (("نقطه ویرگول", "نقطه‌ویرگول"), "؛"),
+    (("ویرگول", "کاما"), "،"),
+    (("نقطه",), "."),
+    (("خط بعد", "سر خط", "خط جدید"), "\n"),
+]
+
+
+def apply_voice_commands(t):
+    import re
+    for words, sym in VOICE_COMMANDS:
+        for w in words:
+            pat = r"\s*[،,.]?\s*(?<![\w\u200c])" + re.escape(w) + r"(?![\w\u200c])\s*[.،,]?"
+            rep = "\n" if sym == "\n" else sym + " "
+            t = re.sub(pat, lambda m, rep=rep: rep, t)
+    t = re.sub(r" +\n", "\n", t)
+    t = re.sub(r"\n +", "\n", t)
+    t = re.sub(r"([.،؛؟!:])\s*([.،؛؟!:])", r"\2", t)   # keep the spoken sign over an auto one
+    return t.strip(" ")
+
+
+def postprocess(text, cfg):
+    t = text
+    for e in cfg.get("dictionary", []):
+        if e.get("from") and e.get("to"):
+            t = t.replace(e["from"], e["to"])
+    if cfg.get("voice_commands", True):
+        t = apply_voice_commands(t)
+    if cfg.get("digits", "persian") == "persian":
+        t = t.translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+    else:
+        t = t.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    return t.strip()
+
+
+def prompt_for(cfg):
+    words = [e["to"] for e in cfg.get("dictionary", []) if e.get("to")][:40]
+    return INITIAL_PROMPT + (" " + "، ".join(words) + "." if words else "")
 
 
 # ---------------------------------------------------------------- models
@@ -411,12 +528,12 @@ class Transcriber:
             self.name = name
         log(f"model loaded: {name} threads={threads}")
 
-    def transcribe(self, audio, beam_size=5, persian_punct=True):
+    def transcribe(self, audio, beam_size=5, persian_punct=True, prompt=None):
         with self.lock:
             segments, _info = self.model.transcribe(
                 audio, language="fa", task="transcribe", beam_size=beam_size,
                 vad_filter=True, vad_parameters={"min_silence_duration_ms": 500},
-                initial_prompt=INITIAL_PROMPT, condition_on_previous_text=False,
+                initial_prompt=prompt or INITIAL_PROMPT, condition_on_previous_text=False,
                 without_timestamps=True)
             return clean_text(" ".join(s.text for s in segments), persian_punct)
 
