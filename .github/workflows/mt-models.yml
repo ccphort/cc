@@ -1,0 +1,39 @@
+name: Publish translation models
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; df -h .
+      - name: Install converter
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "transformers==4.44.2" ctranslate2==4.6.0 sentencepiece protobuf
+      - name: Convert, test and split
+        run: |
+          mkdir -p out
+          for pair in "nllb-600m:facebook/nllb-200-distilled-600M" "nllb-1.3b:facebook/nllb-200-distilled-1.3B"; do
+            name=${pair%%:*}; repo=${pair#*:}
+            ct2-transformers-converter --model $repo --output_dir conv/$name \
+              --copy_files sentencepiece.bpe.model --quantization int8 --low_cpu_mem_usage
+            python tools/mt_test.py conv/$name
+            python tools/split_model.py conv/$name $name out
+            rm -rf conv/$name ~/.cache/huggingface
+          done
+          ls -l out
+      - name: Upload to models release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload models-v1 out/* --clobber

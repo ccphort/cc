@@ -314,6 +314,22 @@ MODELS = {
 }
 
 
+# translation models (Meta NLLB-200, CTranslate2 int8) — same download system
+MT_MODELS = {
+    "nllb-600m": {
+        "title": "مترجم سریع",
+        "subtitle": "NLLB-200 (600M) — ترجمهٔ خوب و سریع، مناسب استفادهٔ روزمره",
+        "size": "حدود ۶۲۰ مگابایت",
+    },
+    "nllb-1.3b": {
+        "title": "مترجم دقیق",
+        "subtitle": "NLLB-200 (1.3B) — ترجمهٔ روان‌تر و دقیق‌تر، حدود ۲ برابر کندتر",
+        "size": "حدود ۱٫۴ گیگابایت",
+    },
+}
+ALL_MODELS = {**MODELS, **MT_MODELS}
+
+
 def model_dirs():
     # parent folder too: Windows "Extract All" often puts a new version in a subfolder
     return [os.path.join(base_dir(), "models"), user_models_dir(),
@@ -331,7 +347,12 @@ def model_path(name):
 def installed_models():
     return [n for n in MODELS if model_path(n)] + sorted(
         n for d in model_dirs() if os.path.isdir(d) for n in os.listdir(d)
-        if n not in MODELS and not n.startswith(".") and os.path.isfile(os.path.join(d, n, "model.bin")))
+        if n not in ALL_MODELS and not n.startswith(".") and not n.startswith("nllb")
+        and os.path.isfile(os.path.join(d, n, "model.bin")))
+
+
+def installed_mt_models():
+    return [n for n in MT_MODELS if model_path(n)]
 
 
 def model_deletable(name):
@@ -547,6 +568,93 @@ class Transcriber:
                 initial_prompt=prompt or INITIAL_PROMPT, condition_on_previous_text=False,
                 without_timestamps=True)
             return clean_text(" ".join(s.text for s in segments), persian_punct)
+
+
+# ---------------------------------------------------------------- text translation
+import re as _re
+
+NLLB_LANG = {"fa": "pes_Arab", "en": "eng_Latn"}
+_FA_CHARS = _re.compile(r"[\u0600-\u06FF]")
+
+
+def detect_lang(text):
+    fa = len(_FA_CHARS.findall(text))
+    lat = len(_re.findall(r"[A-Za-z]", text))
+    return "fa" if fa >= lat else "en"
+
+
+def _split_sentences(par):
+    parts = _re.split(r"(?<=[.!?؟!…])\s+", par.strip())
+    out = []
+    for p in parts:
+        while len(p) > 400:              # very long sentence: cut at a comma or space
+            cut = max(p.rfind("،", 0, 400), p.rfind(",", 0, 400), p.rfind(" ", 0, 400))
+            cut = cut if cut > 100 else 400
+            out.append(p[:cut + 1].strip())
+            p = p[cut + 1:]
+        if p.strip():
+            out.append(p.strip())
+    return out
+
+
+def _fix_fa(t):
+    t = t.replace("ي", "ی").replace("ك", "ک").replace(" ،", "،").replace(" ؟", "؟")
+    t = _re.sub(r"\s+([.!:؛])", r"\1", t)
+    return t.replace("?", "؟").replace(",", "،") if _FA_CHARS.search(t) else t
+
+
+class TextTranslator:
+    """Offline EN<->FA translation with NLLB-200 on CTranslate2."""
+
+    def __init__(self):
+        self.tr = None
+        self.sp = None
+        self.name = None
+        self.lock = threading.Lock()
+
+    def load(self, name):
+        path = model_path(name)
+        if not path:
+            raise FileNotFoundError(name)
+        self.load_path(path)
+        self.name = name
+
+    def load_path(self, path):
+        import ctranslate2
+        import sentencepiece as spm
+        threads = max(4, (os.cpu_count() or 8) // 2)
+        with self.lock:
+            self.tr = None
+            self.sp = spm.SentencePieceProcessor(model_file=os.path.join(path, "sentencepiece.bpe.model"))
+            self.tr = ctranslate2.Translator(path, device="cpu", compute_type="int8", intra_threads=threads)
+        log(f"mt model loaded: {path}")
+
+    def translate(self, text, src=None, tgt=None, beam=4):
+        text = (text or "").strip()
+        if not text:
+            return ""
+        src = src or detect_lang(text)
+        tgt = tgt or ("en" if src == "fa" else "fa")
+        # keep the paragraph layout; translate sentence by sentence in one batch
+        pars = text.split("\n")
+        jobs = []
+        for pi, par in enumerate(pars):
+            for sent in _split_sentences(par):
+                jobs.append((pi, sent))
+        if not jobs:
+            return ""
+        with self.lock:
+            batch = [[NLLB_LANG[src]] + self.sp.encode(s, out_type=str) + ["</s>"] for _, s in jobs]
+            res = self.tr.translate_batch(batch, target_prefix=[[NLLB_LANG[tgt]]] * len(batch),
+                                          beam_size=beam, max_decoding_length=512,
+                                          repetition_penalty=1.1, no_repeat_ngram_size=4,
+                                          max_batch_size=16)
+            outs = [self.sp.decode([t for t in r.hypotheses[0] if t != NLLB_LANG[tgt]]) for r in res]
+        joined = [[] for _ in pars]
+        for (pi, _), o in zip(jobs, outs):
+            joined[pi].append(o.strip())
+        result = "\n".join(" ".join(x) for x in joined)
+        return _fix_fa(result) if tgt == "fa" else result
 
 
 # ---------------------------------------------------------------- microphones
