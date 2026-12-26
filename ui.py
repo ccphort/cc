@@ -1113,6 +1113,7 @@ def build_translate(win):
 
     def pane(title_text):
         card = SimpleCardWidget()
+        card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         v = QVBoxLayout(card)
         v.setContentsMargins(14, 12, 14, 12)
         v.setSpacing(8)
@@ -1999,6 +2000,29 @@ def run(tray_mode=False, ui_selftest=None):
             from PySide6.QtGui import QFontInfo
             for wdg in (win.state_label, win.hint_label, win.test_btn, win.stat_words.val):
                 log(f"font check {type(wdg).__name__}: {QFontInfo(wdg.font()).family()}")
+            if core.installed_mt_models():
+                setTheme(Theme.DARK)
+                win.switchTo(win.translate_page)
+                tp = win.translate_page
+                tp.src.setPlainText("Typino now has an offline translator. It works without the internet.\n"
+                                    "You can type, paste or simply speak.")
+                tp.run_translate()
+                t = time.time()
+                while time.time() - t < 60 and not tp.dst.toPlainText():
+                    app.processEvents()
+                    time.sleep(0.05)
+                t = time.time()
+                while time.time() - t < 0.8:
+                    app.processEvents()
+                log(f"ui translate: {tp.dst.toPlainText()!r}")
+                win.grab().save(f"{ui_selftest}-translate-filled.png")
+                win.switchTo(win.models)
+                t = time.time()
+                while time.time() - t < 0.6:
+                    app.processEvents()
+                win.models.verticalScrollBar().setValue(10000)
+                app.processEvents()
+                win.grab().save(f"{ui_selftest}-models-mt.png")
             dlg = WhatsNewDialog(win, core.VERSION)
             dlg.show()
             t = time.time()

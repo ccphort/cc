@@ -612,8 +612,15 @@ def _split_sentences(par):
     return out
 
 
+_ZW = "\u200c"
+
+
 def _fix_fa(t):
     t = t.replace("ي", "ی").replace("ك", "ک").replace(" ،", "،").replace(" ؟", "؟")
+    # half-spaces (نیم‌فاصله) that the model writes as plain spaces
+    t = _re.sub(r"(^|[\s«(])(ن?می) (?=[\u0622-\u06CC])", r"\1\2" + _ZW, t)
+    t = _re.sub(r"(?<=[\u0622-\u06CC]) (ها|های|هایی|هایم|هایت|هایش|تر|ترین|ای)(?=$|[\s.،؟!:؛»)])", _ZW + r"\1", t)
+    t = t.replace("به روز", "به" + _ZW + "روز")
     t = _re.sub(r"\s+([.!:؛])", r"\1", t)
     return t.replace("?", "؟").replace(",", "،") if _FA_CHARS.search(t) else t
 
@@ -666,8 +673,12 @@ class TextTranslator:
                                           max_batch_size=16)
             outs = [self.sp.decode([t for t in r.hypotheses[0] if t != NLLB_LANG[tgt]]) for r in res]
         joined = [[] for _ in pars]
-        for (pi, _), o in zip(jobs, outs):
-            joined[pi].append(o.strip())
+        for (pi, sent), o in zip(jobs, outs):
+            o = o.strip()
+            end = sent.rstrip()[-1:]
+            if o and end in ".!?؟" and o[-1] not in ".!?؟…":
+                o += {"?": "؟", "؟": "?"}.get(end, end) if (end in "?؟") else end
+            joined[pi].append(o)
         result = "\n".join(" ".join(x) for x in joined)
         return _fix_fa(result) if tgt == "fa" else result
 
