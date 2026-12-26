@@ -37,7 +37,37 @@ def selftest():
         return 1
 
 
+def mt_selftest():
+    """Download the fast translation model (if needed) and translate both ways (CI check)."""
+    out = os.path.join(core.base_dir(), "selftest-mt.txt")
+    try:
+        import threading
+        name = "nllb-600m"
+        if not core.model_path(name):
+            ev, res = threading.Event(), {}
+            core.ModelDownloader(name, lambda *a: None,
+                                 lambda ok, msg: (res.update(ok=ok, msg=msg), ev.set())).start()
+            ev.wait()
+            assert res["ok"], res["msg"]
+        t = core.TextTranslator()
+        t.load(name)
+        lines = []
+        for s in ("The new update fixes several bugs and makes the app noticeably faster.",
+                  "لطفاً فایل را تا فردا صبح برای من بفرستید تا بتوانم آن را بررسی کنم."):
+            t0 = time.time()
+            lines.append(f"{s} => {t.translate(s)} ({time.time() - t0:.1f}s)")
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("OK\n" + "\n".join(lines) + "\n")
+        return 0
+    except Exception:
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("FAIL\n" + traceback.format_exc())
+        return 1
+
+
 def main():
+    if "--mt-selftest" in sys.argv:
+        sys.exit(mt_selftest())
     if "--selftest" in sys.argv:
         sys.exit(selftest())
     try:

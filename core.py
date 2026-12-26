@@ -12,7 +12,7 @@ import urllib.request
 
 APP_NAME = "SedaNevis"
 APP_TITLE = "تایپینو"
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 SAMPLE_RATE = 16000
 AUTHOR = "محمد قاسمی"
 TELEGRAM = "https://t.me/ccphort"
@@ -86,10 +86,20 @@ DEFAULTS = {
     "tray_hint_shown": False,
     "check_updates": True,
     "last_seen_version": "",
+    "mt_model": "nllb-600m",
+    "mt_direction": "auto",    # auto | en-fa | fa-en
+    "mt_live": True,
 }
 
 # نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
 CHANGELOG = {
+    "1.4.0": [
+        "🌐 بخش تازهٔ «مترجم»: انگلیسی به فارسی و فارسی به انگلیسی، کاملاً آفلاین",
+        "🧠 دو مدل ترجمه در بخش مدل‌ها: «مترجم سریع» و «مترجم دقیق»؛ هر وقت خواستی دانلود و فعال کن",
+        "🔎 تشخیص خودکار زبان و ترجمهٔ زنده همان‌طور که می‌نویسی",
+        "🎙️ دکمهٔ «بگو و ترجمه کن»: حرف بزن، متنش نوشته و همان لحظه ترجمه می‌شود",
+        "📋 کپی ترجمه، جابه‌جایی جهت ترجمه و حفظ پاراگراف‌ها",
+    ],
     "1.3.2": [
         "🔤 فونت ایران‌سنس حالا واقعاً روی همهٔ برنامه اعمال می‌شود",
     ],
@@ -318,12 +328,12 @@ MODELS = {
 MT_MODELS = {
     "nllb-600m": {
         "title": "مترجم سریع",
-        "subtitle": "NLLB-200 (600M) — ترجمهٔ خوب و سریع، مناسب استفادهٔ روزمره",
+        "subtitle": "ترجمهٔ خوب و سریع، مناسب استفادهٔ روزمره",
         "size": "حدود ۶۲۰ مگابایت",
     },
     "nllb-1.3b": {
         "title": "مترجم دقیق",
-        "subtitle": "NLLB-200 (1.3B) — ترجمهٔ روان‌تر و دقیق‌تر، حدود ۲ برابر کندتر",
+        "subtitle": "ترجمهٔ روان‌تر و دقیق‌تر، حدود ۲ برابر کندتر",
         "size": "حدود ۱٫۴ گیگابایت",
     },
 }
@@ -560,14 +570,19 @@ class Transcriber:
             self.name = name
         log(f"model loaded: {name} threads={threads}")
 
-    def transcribe(self, audio, beam_size=5, persian_punct=True, prompt=None):
+    def transcribe(self, audio, beam_size=5, persian_punct=True, prompt=None, language="fa"):
+        if language != "fa":
+            prompt = prompt if prompt is not None else ("Hello. This is a clear English sentence."
+                                                        if language == "en" else None)
         with self.lock:
             segments, _info = self.model.transcribe(
-                audio, language="fa", task="transcribe", beam_size=beam_size,
+                audio, language=language, task="transcribe", beam_size=beam_size,
                 vad_filter=True, vad_parameters={"min_silence_duration_ms": 500},
-                initial_prompt=prompt or INITIAL_PROMPT, condition_on_previous_text=False,
+                initial_prompt=(prompt or INITIAL_PROMPT) if language == "fa" else prompt,
+                condition_on_previous_text=False,
                 without_timestamps=True)
-            return clean_text(" ".join(s.text for s in segments), persian_punct)
+            text = " ".join(s.text for s in segments)
+            return clean_text(text, persian_punct) if language == "fa" else " ".join(text.split())
 
 
 # ---------------------------------------------------------------- text translation

@@ -20,7 +20,7 @@ jobs:
       - name: Install converter
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install "transformers==4.44.2" ctranslate2==4.6.0 sentencepiece protobuf
+          pip install "transformers==4.44.2" ctranslate2==4.6.0 sentencepiece protobuf accelerate
       - name: Convert, test and split
         run: |
           mkdir -p out

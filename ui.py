@@ -21,7 +21,8 @@ from qfluentwidgets import (FluentWindow, FluentIcon as FIF, NavigationItemPosit
                             BodyLabel, CaptionLabel, StrongBodyLabel, ProgressBar, InfoBar,
                             InfoBarPosition, HyperlinkButton, IconWidget, setTheme, Theme,
                             setThemeColor, isDarkTheme, SystemTrayMenu, Action, MessageBox,
-                            qconfig, MessageBoxBase, LineEdit, SearchLineEdit, setFontFamilies)
+                            qconfig, MessageBoxBase, LineEdit, SearchLineEdit, setFontFamilies,
+                            PlainTextEdit)
 
 import core
 from core import log
@@ -161,6 +162,7 @@ class Engine(QObject):
     transcribed = Signal(object, bool)          # history item, pasted
     modelChanged = Signal(str)
     hotkeyChanged = Signal(str)
+    mtChanged = Signal(str)
     _invoke = Signal(object)
 
     def __init__(self, cfg, history, stats=None):
@@ -170,6 +172,9 @@ class Engine(QObject):
         self.stats = stats or core.Stats()
         self.tr = core.Transcriber()
         self.rec = core.Recorder()
+        self.mt = core.TextTranslator()
+        self.mt_state = "none"          # none | loading | ready | error
+        self.voice_cb = None
         self.state = "loading"
         self.paste_after = True
         self.hooks = []
@@ -214,6 +219,97 @@ class Engine(QObject):
                 log(traceback.format_exc())
                 self.set_state("error")
                 self.call(lambda: self.notify.emit("مدل بارگذاری نشد (جزئیات در log.txt)", "error", 6000))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------- translator
+    def load_mt(self, name=None, done=None):
+        inst = core.installed_mt_models()
+        if not inst:
+            self.mt_state = "none"
+            self.call(lambda: self.mtChanged.emit("none"))
+            return
+        name = name or self.cfg.get("mt_model")
+        if name not in inst:
+            name = inst[0]
+        if self.mt_state == "loading" or (self.mt_state == "ready" and self.mt.name == name):
+            if done and self.mt_state == "ready":
+                self.call(done)
+            return
+        self.mt_state = "loading"
+        self.call(lambda: self.mtChanged.emit("loading"))
+
+        def work():
+            try:
+                self.mt.load(name)
+                self.cfg["mt_model"] = name
+                self.save()
+                self.mt_state = "ready"
+                if done:
+                    self.call(done)
+            except Exception:
+                log(traceback.format_exc())
+                self.mt_state = "error"
+            self.call(lambda: self.mtChanged.emit(self.mt_state))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def translate(self, text, src, tgt, done):
+        """Translate in a worker thread; done(result or None) on the UI thread."""
+        def work():
+            try:
+                t0 = time.time()
+                out = self.mt.translate(text, src, tgt)
+                log(f"translate {src}->{tgt} {len(text)} chars in {time.time() - t0:.1f}s")
+            except Exception:
+                log(traceback.format_exc())
+                out = None
+            self.call(lambda: done(out))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def start_voice(self, cb):
+        """Record from the translator page; cb(text) gets the transcript."""
+        if self.state != "ready":
+            self.start_rec(False)           # shows the right warning
+            return False
+        try:
+            self.rec.start(self.cfg.get("mic", ""))
+        except Exception:
+            log(traceback.format_exc())
+            self.call(lambda: self.notify.emit("میکروفون پیدا نشد یا در دسترس نیست", "error", 4000))
+            return False
+        if self.cfg.get("play_sounds", True):
+            core.beep("start")
+        self.voice_cb = cb
+        self.set_state("recording")
+        return True
+
+    def stop_voice(self, language):
+        if self.state != "recording" or not self.voice_cb:
+            return
+        cb, self.voice_cb = self.voice_cb, None
+        audio = self.rec.stop()
+        if self.cfg.get("play_sounds", True):
+            core.beep("stop")
+        if len(audio) < core.SAMPLE_RATE * 0.4:
+            self.set_state("ready")
+            self.call(lambda: cb(""))
+            return
+        self.set_state("busy")
+
+        def work():
+            text = ""
+            try:
+                text = self.tr.transcribe(audio, core.QUALITY_BEAM.get(self.cfg.get("quality"), 5),
+                                          True, core.prompt_for(self.cfg) if language == "fa" else None,
+                                          language=language)
+                if language is None and core.detect_lang(text) == "fa":
+                    text = core.clean_text(text)
+            except Exception:
+                log(traceback.format_exc())
+            self.set_state("ready")
+            self.call(lambda: cb(text))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -301,6 +397,8 @@ class Engine(QObject):
 
     def stop_rec(self):
         if self.state != "recording":
+            return
+        if self.voice_cb:
             return
         audio = self.rec.stop()
         if self.cfg.get("play_sounds", True):
@@ -814,16 +912,18 @@ class ModelCard(CardWidget):
         super().__init__()
         self.win, self.name = win, name
         self.dl = None
-        info = core.MODELS[name]
+        info = core.ALL_MODELS[name]
+        self.is_mt = name in core.MT_MODELS
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(8)
         top = QHBoxLayout()
-        top.addWidget(Emoji("high_voltage" if name == "large-v3-turbo" else "brain", 44))
+        top.addWidget(Emoji({"large-v3-turbo": "high_voltage", "nllb-600m": "globe_with_meridians",
+                             "nllb-1.3b": "brain"}.get(name, "brain"), 44))
         top.addSpacing(8)
         col = QVBoxLayout()
         col.setSpacing(2)
-        col.addWidget(SubtitleLabel("مدل " + info["title"]))
+        col.addWidget(SubtitleLabel(info["title"] if self.is_mt else "مدل " + info["title"]))
         sub = BodyLabel(info["subtitle"])
         sub.setWordWrap(True)
         col.addWidget(sub)
@@ -843,19 +943,32 @@ class ModelCard(CardWidget):
         self.bar_text = CaptionLabel("")
         lay.addWidget(self.bar)
         lay.addWidget(self.bar_text)
-        self.use_btn.clicked.connect(lambda: win.engine.load_model(name))
+        self.use_btn.clicked.connect(self.use)
         self.dl_btn.clicked.connect(self.start_download)
         self.cancel_btn.clicked.connect(self.stop_download)
         self.del_btn.clicked.connect(self.delete)
         self.refresh()
 
+    def use(self):
+        if self.is_mt:
+            self.win.engine.cfg["mt_model"] = self.name
+            self.win.engine.save()
+            self.win.engine.load_mt(self.name)
+        else:
+            self.win.engine.load_model(self.name)
+
     def refresh(self):
         eng = self.win.engine
         installed = bool(core.model_path(self.name))
-        active = eng.tr.name == self.name and eng.state not in ("error",)
+        if self.is_mt:
+            active = installed and (eng.mt.name == self.name if eng.mt.name else
+                                    eng.cfg.get("mt_model") == self.name or
+                                    core.installed_mt_models()[:1] == [self.name])
+        else:
+            active = eng.tr.name == self.name and eng.state not in ("error",)
         downloading = self.dl is not None
         partial = os.path.isdir(os.path.join(core.user_models_dir(), "." + self.name + ".partial"))
-        size = core.MODELS[self.name]["size"]
+        size = core.ALL_MODELS[self.name]["size"]
         if active:
             self.status.setText("✓ در حال استفاده")
         elif installed:
@@ -865,7 +978,8 @@ class ModelCard(CardWidget):
         else:
             self.status.setText(f"نصب نشده — {size}" + (" (دانلود نیمه‌کاره، ادامه می‌دهد)" if partial else ""))
         self.use_btn.setVisible(installed and not active)
-        self.use_btn.setEnabled(eng.state in ("ready", "error", "nomodel"))
+        self.use_btn.setEnabled(eng.mt_state != "loading" if self.is_mt else
+                                eng.state in ("ready", "error", "nomodel"))
         self.dl_btn.setVisible(not installed and not downloading)
         self.dl_btn.setText("ادامهٔ دانلود" if partial else "دانلود و نصب")
         self.cancel_btn.setVisible(downloading)
@@ -891,7 +1005,11 @@ class ModelCard(CardWidget):
             def ui():
                 self.dl = None
                 if ok:
-                    self.win.toast(f"مدل {core.MODELS[self.name]['title']} نصب شد", "success", 4000)
+                    self.win.toast(f"{core.ALL_MODELS[self.name]['title']} نصب شد", "success", 4000)
+                    if self.is_mt and (eng.mt.name is None or len(core.installed_mt_models()) == 1):
+                        eng.cfg["mt_model"] = self.name
+                        eng.save()
+                        eng.load_mt(self.name)
                 elif msg == "cancelled":
                     self.win.toast("دانلود متوقف شد؛ هر وقت بزنی از همان‌جا ادامه می‌دهد", "info", 3500)
                 else:
@@ -913,7 +1031,7 @@ class ModelCard(CardWidget):
             QTimer.singleShot(1500, lambda: self.cancel_btn.setEnabled(True))
 
     def delete(self):
-        box = MessageBox("حذف مدل", f"مدل {core.MODELS[self.name]['title']} از کامپیوتر پاک شود؟", self.win)
+        box = MessageBox("حذف مدل", f"{core.ALL_MODELS[self.name]['title']} از کامپیوتر پاک شود؟", self.win)
         box.yesButton.setText("حذف")
         box.cancelButton.setText("نه")
         if box.exec():
@@ -927,10 +1045,293 @@ def build_models(win):
                      "دانلود قابل توقف است و دفعهٔ بعد از همان‌جا ادامه پیدا می‌کند.")
     note.setWordWrap(True)
     lay.addWidget(note)
-    win.model_cards = [ModelCard(win, n) for n in core.MODELS]
-    for c in win.model_cards:
-        lay.addWidget(c)
+    win.model_cards = []
+    for title, names in (("گفتار به متن", core.MODELS), ("مترجم انگلیسی و فارسی", core.MT_MODELS)):
+        lay.addSpacing(6)
+        lay.addWidget(StrongBodyLabel(title))
+        for n in names:
+            c = ModelCard(win, n)
+            win.model_cards.append(c)
+            lay.addWidget(c)
+    mt_note = CaptionLabel("مدل‌های ترجمه: Meta NLLB-200 (مجوز CC-BY-NC، فقط استفادهٔ غیرتجاری). "
+                           "بعد از دانلود، ترجمه بدون اینترنت انجام می‌شود.")
+    mt_note.setWordWrap(True)
+    lay.addWidget(mt_note)
     lay.addStretch(1)
+    return area
+
+
+LANG_NAME = {"fa": "فارسی", "en": "انگلیسی"}
+DIR_TEXT = {"auto": "تشخیص خودکار", "en-fa": "انگلیسی ← فارسی", "fa-en": "فارسی ← انگلیسی"}
+
+
+def build_translate(win):
+    eng = win.engine
+    cfg = eng.cfg
+    area, lay = page_shell("translate", "مترجم", "globe_with_meridians")
+    page = area
+
+    # --- no model banner
+    banner = CardWidget()
+    bl = QHBoxLayout(banner)
+    bl.setContentsMargins(18, 14, 18, 14)
+    bl.addWidget(Emoji("light_bulb", 36))
+    bl.addSpacing(6)
+    banner_text = BodyLabel("برای ترجمهٔ آفلاین، یک بار مدل ترجمه را از بخش «مدل‌ها» دانلود کن.")
+    banner_text.setWordWrap(True)
+    bl.addWidget(banner_text, 1)
+    go = PrimaryPushButton(FIF.DOWNLOAD, "رفتن به مدل‌ها")
+    go.clicked.connect(lambda: win.switchTo(win.models))
+    bl.addWidget(go)
+    lay.addWidget(banner)
+
+    # --- toolbar
+    bar = QHBoxLayout()
+    bar.setSpacing(8)
+    direction = ComboBox()
+    for k, v in DIR_TEXT.items():
+        direction.addItem(v, userData=k)
+    direction.setCurrentIndex(list(DIR_TEXT).index(cfg.get("mt_direction", "auto")))
+    swap = ToolButton(FIF.SYNC)
+    swap.setToolTip("جابه‌جا کردن متن و جهت ترجمه")
+    live = SwitchButton()
+    live.setOnText("ترجمهٔ زنده")
+    live.setOffText("ترجمهٔ زنده")
+    live.setChecked(cfg.get("mt_live", True))
+    status = CaptionLabel("")
+    bar.addWidget(direction)
+    bar.addWidget(swap)
+    bar.addSpacing(12)
+    bar.addWidget(live)
+    bar.addStretch(1)
+    bar.addWidget(status)
+    lay.addLayout(bar)
+
+    # --- two panes
+    panes = QHBoxLayout()
+    panes.setSpacing(12)
+
+    def pane(title_text):
+        card = SimpleCardWidget()
+        v = QVBoxLayout(card)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(8)
+        head = QHBoxLayout()
+        t = StrongBodyLabel(title_text)
+        head.addWidget(t)
+        head.addStretch(1)
+        v.addLayout(head)
+        ed = PlainTextEdit()
+        ed.setMinimumHeight(260)
+        f = ed.font()
+        f.setPointSize(12)
+        ed.setFont(f)
+        v.addWidget(ed, 1)
+        foot = QHBoxLayout()
+        v.addLayout(foot)
+        return card, t, ed, head, foot
+
+    src_card, src_title, src, src_head, src_foot = pane("متن")
+    dst_card, dst_title, dst, dst_head, dst_foot = pane("ترجمه")
+    src.setPlaceholderText("متن فارسی یا انگلیسی را اینجا بنویس یا بچسبان...\n"
+                           "Type or paste English or Persian text here...")
+    dst.setReadOnly(True)
+    dst.setPlaceholderText("ترجمه اینجا نشان داده می‌شود")
+    panes.addWidget(src_card, 1)
+    panes.addWidget(dst_card, 1)
+    lay.addLayout(panes, 1)
+
+    mic = PushButton(emo("studio_microphone"), "بگو و ترجمه کن")
+    clear = TransparentPushButton(FIF.DELETE, "پاک کردن")
+    paste = TransparentPushButton(FIF.PASTE, "چسباندن")
+    count = CaptionLabel("")
+    src_foot.addWidget(mic)
+    src_foot.addWidget(paste)
+    src_foot.addWidget(clear)
+    src_foot.addStretch(1)
+    src_foot.addWidget(count)
+    go_btn = PrimaryPushButton(emo("sparkles"), "ترجمه کن")
+    go_btn.setToolTip("Ctrl+Enter")
+    copy = PushButton(FIF.COPY, "کپی ترجمه")
+    dst_foot.addWidget(go_btn)
+    dst_foot.addWidget(copy)
+    dst_foot.addStretch(1)
+
+    tip = CaptionLabel("ترجمه کاملاً روی همین کامپیوتر انجام می‌شود و به اینترنت نیازی ندارد. "
+                       "جمله‌های کامل و درست‌نوشته، ترجمهٔ بهتری می‌گیرند.")
+    tip.setWordWrap(True)
+    lay.addWidget(tip)
+
+    st = {"busy": False, "again": False, "last": None, "rec": False}
+    timer = QTimer(page)
+    timer.setSingleShot(True)
+    timer.setInterval(900)
+
+    def langs(text):
+        d = direction.currentData()
+        if d == "en-fa":
+            return "en", "fa"
+        if d == "fa-en":
+            return "fa", "en"
+        s_ = core.detect_lang(text) if text.strip() else "en"
+        return s_, ("en" if s_ == "fa" else "fa")
+
+    def set_dir(widget, lang):
+        widget.setLayoutDirection(Qt.RightToLeft if lang == "fa" else Qt.LeftToRight)
+        opt = widget.document().defaultTextOption()
+        opt.setTextDirection(Qt.RightToLeft if lang == "fa" else Qt.LeftToRight)
+        opt.setAlignment(Qt.AlignRight if lang == "fa" else Qt.AlignLeft)
+        widget.document().setDefaultTextOption(opt)
+
+    def refresh_titles():
+        a, b = langs(src.toPlainText())
+        auto_ = direction.currentData() == "auto"
+        empty = not src.toPlainText().strip()
+        src_title.setText("متن (تشخیص خودکار زبان)" if auto_ and empty else
+                          "متن " + LANG_NAME[a] + (" (خودکار)" if auto_ else ""))
+        dst_title.setText("ترجمه" if auto_ and empty else "ترجمهٔ " + LANG_NAME[b])
+        set_dir(src, a)
+        set_dir(dst, b)
+        n = len(src.toPlainText().split())
+        count.setText(fa_digits(f"{n} کلمه") if n else "")
+
+    def refresh_state(*_):
+        has = bool(core.installed_mt_models())
+        banner.setVisible(not has)
+        ms = eng.mt_state
+        name = core.MT_MODELS.get(eng.mt.name or cfg.get("mt_model"), {}).get("title", "")
+        if not has:
+            status.setText("مدل ترجمه نصب نیست")
+        elif ms == "loading":
+            status.setText("در حال آماده کردن مترجم...")
+        elif ms == "error":
+            status.setText("مترجم بارگذاری نشد (log.txt)")
+        elif st["busy"]:
+            status.setText("در حال ترجمه...")
+        else:
+            status.setText(f"✓ {name}" if ms == "ready" else name)
+        go_btn.setEnabled(has and ms != "loading" and not st["busy"])
+        mic.setText("تمام شد، ترجمه کن" if st["rec"] else "بگو و ترجمه کن")
+        win.refresh_models()
+
+    def run_translate():
+        text = src.toPlainText().strip()
+        if not text:
+            dst.setPlainText("")
+            return
+        if not core.installed_mt_models():
+            win.toast("اول از بخش «مدل‌ها» یک مدل ترجمه دانلود کن", "warning", 3500)
+            return
+        if eng.mt_state != "ready":
+            eng.load_mt(done=run_translate)
+            return
+        a, b = langs(text)
+        if st["busy"]:
+            st["again"] = True
+            return
+        if st["last"] == (text, a, b):
+            return
+        st["busy"] = True
+        refresh_state()
+
+        def done(out):
+            st["busy"] = False
+            if out is None:
+                win.toast("ترجمه انجام نشد (جزئیات در log.txt)", "error", 4000)
+            else:
+                st["last"] = (text, a, b)
+                dst.setPlainText(out)
+            refresh_state()
+            if st["again"]:
+                st["again"] = False
+                run_translate()
+
+        eng.translate(text, a, b, done)
+
+    def on_text():
+        refresh_titles()
+        st["last"] = None if st["last"] and st["last"][0] != src.toPlainText().strip() else st["last"]
+        if live.isChecked() and eng.mt_state == "ready" and len(src.toPlainText()) < 3000:
+            timer.start()
+        if not src.toPlainText().strip():
+            dst.setPlainText("")
+
+    def on_dir(_i=None):
+        cfg["mt_direction"] = direction.currentData()
+        eng.save()
+        st["last"] = None
+        refresh_titles()
+        if src.toPlainText().strip():
+            run_translate()
+
+    def do_swap():
+        a, b = langs(src.toPlainText())
+        out = dst.toPlainText()
+        if direction.currentData() != "auto":
+            direction.setCurrentIndex(list(DIR_TEXT).index(f"{b}-{a}"))
+        if out:
+            src.setPlainText(out)
+
+    def do_copy():
+        if dst.toPlainText():
+            QApplication.clipboard().setText(dst.toPlainText())
+            win.toast("ترجمه کپی شد", "success", 1500)
+
+    def do_paste():
+        t = QApplication.clipboard().text()
+        if t:
+            src.setPlainText(t)
+            run_translate()
+
+    def do_mic():
+        if st["rec"]:
+            st["rec"] = False
+            d = direction.currentData()
+            lang = {"en-fa": "en", "fa-en": "fa"}.get(d)
+            eng.stop_voice(lang)
+            status.setText("در حال نوشتن گفتار...")
+            refresh_state()
+            return
+
+        def got(text):
+            st["rec"] = False
+            refresh_state()
+            if not text:
+                win.toast("چیزی نشنیدم", "warning", 1800)
+                return
+            cur = src.toPlainText().strip()
+            src.setPlainText((cur + " " + text).strip() if cur else text)
+            run_translate()
+
+        if eng.start_voice(got):
+            st["rec"] = True
+            if not core.installed_mt_models():
+                pass
+            elif eng.mt_state != "ready":
+                eng.load_mt()
+            refresh_state()
+
+    timer.timeout.connect(run_translate)
+    src.textChanged.connect(on_text)
+    direction.currentIndexChanged.connect(on_dir)
+    swap.clicked.connect(do_swap)
+    copy.clicked.connect(do_copy)
+    paste.clicked.connect(do_paste)
+    clear.clicked.connect(lambda: src.setPlainText(""))
+    go_btn.clicked.connect(lambda: (st.update(last=None), run_translate()))
+    mic.clicked.connect(do_mic)
+    live.checkedChanged.connect(lambda v: (cfg.update(mt_live=bool(v)), eng.save()))
+    eng.mtChanged.connect(refresh_state)
+
+    from PySide6.QtGui import QShortcut, QKeySequence
+    for seq in ("Ctrl+Return", "Ctrl+Enter"):
+        QShortcut(QKeySequence(seq), src, activated=lambda: (st.update(last=None), run_translate()))
+
+    page.refresh_state = refresh_state
+    page.src, page.dst = src, dst
+    page.run_translate = run_translate
+    refresh_titles()
+    refresh_state()
     return area
 
 
@@ -1346,9 +1747,11 @@ class MainWindow(FluentWindow):
         self.dict_page = build_dictionary(self)
         self.settings = build_settings(self)
         self.models = build_models(self)
+        self.translate_page = build_translate(self)
         self.about = build_about(self)
         self.update_page = build_update(self)
         self.addSubInterface(self.home, emo("house"), "خانه")
+        self.addSubInterface(self.translate_page, emo("globe_with_meridians"), "مترجم")
         self.addSubInterface(self.stats_page, emo("bar_chart"), "آمار")
         self.addSubInterface(self.dict_page, emo("books"), "واژه‌نامه")
         self.addSubInterface(self.models, emo("robot"), "مدل‌ها")
@@ -1373,6 +1776,9 @@ class MainWindow(FluentWindow):
             pass
         self.setCustomBackgroundColor(QColor("#F3F3F3"), QColor("#0C0C0C"))
 
+        self.stackedWidget.currentChanged.connect(
+            lambda _i: self.engine.load_mt() if self.stackedWidget.currentWidget() is self.translate_page
+            and core.installed_mt_models() and self.engine.mt_state in ("none", "error") else None)
         self.overlay = Overlay(engine)
         engine.stateChanged.connect(self.on_state)
         engine.notify.connect(self.on_notify)
@@ -1577,7 +1983,7 @@ def run(tray_mode=False, ui_selftest=None):
     if ui_selftest:
         win.show()
         def snap():
-            for page in (win.home, win.stats_page, win.dict_page, win.settings, win.models, win.about, win.update_page):
+            for page in (win.home, win.translate_page, win.stats_page, win.dict_page, win.settings, win.models, win.about, win.update_page):
                 win.switchTo(page)
                 t = time.time()
                 while time.time() - t < 0.8:
