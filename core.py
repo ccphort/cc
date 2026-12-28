@@ -12,7 +12,7 @@ import urllib.request
 
 APP_NAME = "SedaNevis"
 APP_TITLE = "تایپینو"
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 SAMPLE_RATE = 16000
 AUTHOR = "محمد قاسمی"
 TELEGRAM = "https://t.me/ccphort"
@@ -89,7 +89,7 @@ DEFAULTS = {
     "mt_model": "nllb-600m",
     "mt_direction": "auto",    # auto | en-fa | fa-en
     "mt_live": True,
-    "live_typing": "words",    # words | sentence | off  (Telegram models only)
+    "live_typing": "on",       # on | off  (Telegram models only)
     "yt_folder": "",           # "" = Videos folder
     "yt_hotkey": "ctrl+alt+d",
     "yt_quality": "1080",      # best | 2160 | 1440 | 1080 | 720 | 480 | 360 | audio
@@ -102,6 +102,11 @@ DEFAULTS = {
 
 # نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
 CHANGELOG = {
+    "1.7.2": [
+        "تایپ زنده بازنویسی شد: دیگر فاصلهٔ اضافه، کلمهٔ جاافتاده یا متن به‌هم‌ریخته نمی‌دهد",
+        "کلمه‌ها همان لحظه که حرف می‌زنی روی پیام شناور نشان داده می‌شوند و همان‌جا اصلاح می‌شوند",
+        "هر جملهٔ کامل، یکجا و بی‌غلط در برنامه‌ای که مکان‌نما در آن است چسبانده می‌شود",
+    ],
     "1.7.1": [
         "رفع خطای «Could not copy Chrome cookie database» در دانلودر یوتیوب",
         "کوکی مرورگر حالا «خودکار» است: اول بدون کوکی، بعد با Firefox امتحان می‌کند؛ مرورگری که با آن یوتیوب می‌بینی فرقی نمی‌کند",
@@ -745,114 +750,35 @@ def join_words(words):
 
 
 class LiveTyper:
-    """Types recognized words at the cursor while the user is still talking.
-    Only its own text is ever corrected (backspaced), never anything that was there before."""
+    """Live dictation with the Telegram model.
+    While you talk, the words (and the model's corrections) are shown in the overlay via on_preview;
+    every finished sentence is pasted once at the cursor through the clipboard, so nothing is ever
+    typed key by key or backspaced in other apps (that lost keys in Notepad/Chrome in v1.7.0)."""
 
-    def __init__(self, cfg, words_mode=True):
+    def __init__(self, cfg, on_preview=None, paste=None):
         self.cfg = cfg
-        self.words_mode = words_mode
-        self.typed = ""          # text typed for the open sentence
-        self.sentences = []      # finished sentences (for history)
+        self.on_preview = on_preview or (lambda t: None)
+        self.paste = paste or type_text
+        self.sentences = []
         self.lock = threading.Lock()
 
     def _fmt(self, text):
         t = clean_text(text, self.cfg.get("persian_punct", True))
         return postprocess(t, self.cfg)
 
-    def _write(self, text):
-        import keyboard
-        parts = text.split("\n")
-        for i, part in enumerate(parts):
-            if i:
-                keyboard.send("shift+enter")
-            if part:
-                keyboard.write(part, delay=0, restore_state_after=False, exact=True)
-
-    def _back(self, n):
-        import keyboard
-        for _ in range(n):
-            keyboard.send("backspace")
-
-    def _apply(self, target):
-        p = 0
-        n = min(len(self.typed), len(target))
-        while p < n and self.typed[p] == target[p]:
-            p += 1
-        back = len(self.typed) - p
-        if back and os.environ.get("TYPINO_DEBUG_LIVE"):
-            log(f"live fix -{back}: {self.typed[p:]!r} -> {target[p:]!r}")
-        if back:
-            self._back(back)
-        if target[p:]:
-            self._write(target[p:])
-        self.typed = target
-
-    _PUNCT = set(".،,؟?!؛;: ")
-
-    def _match(self, target):
-        """Index in self.typed where `target` ends, ignoring punctuation; None if typed doesn't start with it."""
-        norm_t = "".join(c for c in target if c not in self._PUNCT)
-        acc = ""
-        for i, c in enumerate(self.typed):
-            if c not in self._PUNCT:
-                acc += c
-            if acc == norm_t:
-                j = i + 1
-                while j < len(self.typed) and self.typed[j] in self._PUNCT:
-                    j += 1
-                return j
-            if not norm_t.startswith(acc):
-                return None
-        return len(self.typed) if acc == norm_t else None
-
     def handle(self, events):
         with self.lock:
             for e in events:
-                if e.get("type") == "commit":
+                kind = e.get("type")
+                if kind == "commit":
                     text = self._fmt(join_words(e.get("words") or []))
-                    if not text:
-                        continue
-                    target = text + " "
-                    cut = self._match(target)
-                    if cut is not None:
-                        # already on screen (maybe with a different comma or dot): keep it, no flicker
-                        self.sentences.append(self.typed[:cut].strip())
-                        self.typed = self.typed[cut:].lstrip(" ")
-                    else:
-                        self._apply(target)
+                    if text:
                         self.sentences.append(text)
-                        self.typed = ""
-                elif e.get("type") == "partial" and self.words_mode:
+                        self.on_preview("")
+                        self.paste(text + (" " if self.cfg.get("add_space", True) else ""))
+                elif kind == "partial":
                     words = (e.get("open") or []) + (e.get("tail") or [])
-                    if len(words) < 2:
-                        continue
-                    target = self._fmt(join_words(words[:-1]))
-                    if not target:
-                        continue
-                    target += " "
-                    nt = "".join(c for c in target if c not in self._PUNCT)
-                    ny = "".join(c for c in self.typed if c not in self._PUNCT)
-                    if ny.startswith(nt):
-                        continue            # nothing new (only a comma/dot changed)
-                    if nt.startswith(ny):
-                        # same words plus new ones: append only the new part
-                        acc, k = "", 0
-                        while k < len(target) and acc != ny:
-                            if target[k] not in self._PUNCT:
-                                acc += target[k]
-                            k += 1
-                        while k < len(target) and target[k] in self._PUNCT and target[k] != " ":
-                            k += 1
-                        extra = target[k:]
-                        if extra and self.typed and not self.typed.endswith(" ") and not extra.startswith(" "):
-                            extra = " " + extra
-                        if (not self.typed or self.typed.endswith(" ")) and extra.startswith(" "):
-                            extra = extra.lstrip(" ")
-                        if extra:
-                            self._write(extra)
-                            self.typed += extra
-                        continue
-                    self._apply(target)
+                    self.on_preview(self._fmt(join_words(words)))
 
     def text(self):
         return " ".join(self.sentences).strip()

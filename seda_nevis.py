@@ -86,22 +86,15 @@ def tg_selftest():
         text = tr.transcribe(audio, 5, True, core.INITIAL_PROMPT)
         assert len(text) > 10, "empty transcript"
         secs = time.time() - t0
-        # live typing: stream the sample in 120 ms pieces into a fake text box
-        box = []
-
-        class Fake(core.LiveTyper):
-            def _write(self, t):
-                box.extend(t)
-
-            def _back(self, n):
-                del box[len(box) - n:]
-        typer = Fake(core.load_config(), True)
+        # live typing: stream the sample in 120 ms pieces; capture previews and pasted sentences
+        box, previews = [], []
+        typer = core.LiveTyper(core.load_config(), on_preview=previews.append, paste=box.append)
         sess = tr.stream(5, core.INITIAL_PROMPT)
         t1 = time.time()
         first = None
         for i in range(0, len(audio), 1920):
             typer.handle(sess.push(audio[i:i + 1920]))
-            if box and first is None:
+            if first is None and any(previews):
                 first = i / core.SAMPLE_RATE
         typer.handle(sess.finish())
         sess.close()

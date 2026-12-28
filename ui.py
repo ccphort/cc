@@ -41,7 +41,7 @@ STATE_COLOR = {
 }
 MODE_TEXT = {"hold": "نگه دار و حرف بزن", "toggle": "یک بار بزن شروع، دوباره بزن تمام"}
 QUALITY_TEXT = {"fast": "سریع", "balanced": "متعادل", "accurate": "دقیق (پیشنهادی)"}
-LIVE_TEXT = {"words": "کلمه به کلمه (پیشنهادی)", "sentence": "جمله به جمله", "off": "خاموش (بعد از رها کردن)"}
+LIVE_TEXT = {"on": "روشن (پیشنهادی)", "off": "خاموش (بعد از رها کردن)"}
 THEME_TEXT = {"auto": "مثل ویندوز", "light": "روشن", "dark": "تیره"}
 
 
@@ -165,6 +165,7 @@ class Engine(QObject):
     hotkeyChanged = Signal(str)
     mtChanged = Signal(str)
     ytTriggered = Signal()
+    liveText = Signal(str)
     _invoke = Signal(object)
 
     def __init__(self, cfg, history, stats=None):
@@ -436,22 +437,23 @@ class Engine(QObject):
             if self.cfg.get("play_sounds", True):
                 core.beep("start")
             self.live = None
-            mode = self.cfg.get("live_typing", "words")
+            mode = self.cfg.get("live_typing", "on")
             if paste and mode != "off" and self.tr.tiny and not self.voice_cb:
-                self.start_live(mode == "words")
+                self.start_live()
             self.set_state("recording")
         except Exception:
             log(traceback.format_exc())
             self.call(lambda: self.notify.emit("میکروفون پیدا نشد یا در دسترس نیست", "error", 4000))
 
     # ---------- live typing (Telegram TinyASR streaming)
-    def start_live(self, words_mode):
+    def start_live(self):
         try:
             sess = self.tr.stream(core.QUALITY_BEAM.get(self.cfg.get("quality"), 4), core.prompt_for(self.cfg))
         except Exception:
             log(traceback.format_exc())
             return
-        live = {"sess": sess, "typer": core.LiveTyper(self.cfg, words_mode), "stop": threading.Event(),
+        typer = core.LiveTyper(self.cfg, on_preview=lambda t: self.call(lambda: self.liveText.emit(t)))
+        live = {"sess": sess, "typer": typer, "stop": threading.Event(),
                 "t0": time.time(), "samples": 0}
         self.live = live
 
@@ -587,6 +589,34 @@ class Overlay(QWidget):
         else:
             self.level_timer.stop()
 
+    def show_live(self, text):
+        """Words heard so far (Telegram model), shown while still recording or finishing."""
+        if not self.engine.cfg.get("show_overlay", True) or self.engine.state not in ("recording", "busy"):
+            return
+        if not text:
+            text = "در حال گوش دادن..." if self.engine.state == "recording" else "در حال نوشتن..."
+        f = QFont(APP_FONT, 11)
+        f.setBold(True)
+        self.setFont(f)
+        scr = QGuiApplication.primaryScreen().availableGeometry()
+        maxw = int(scr.width() * 0.6)
+        fm = self.fontMetrics()
+        # keep the end of the sentence visible
+        shown = text
+        while fm.horizontalAdvance(shown) + 76 > maxw and len(shown) > 10:
+            shown = shown[1:]
+        if shown != text:
+            shown = "…" + shown.lstrip()
+        self.text = shown
+        w = min(max(fm.horizontalAdvance(shown) + 96, 220), maxw)
+        if abs(w - self.width()) > 4 or not self.isVisible():
+            self.resize(w, 48)
+            y = scr.top() + 36 if self.engine.cfg.get("overlay_pos") == "top" else scr.bottom() - self.height() - 36
+            self.move(scr.center().x() - self.width() // 2, y)
+        self.show()
+        self.hide_timer.stop()
+        self.update()
+
     def _tick(self):
         self.level = min(1.0, self.engine.rec.level * 12)
         self.update()
@@ -613,7 +643,9 @@ class Overlay(QWidget):
         p.setBrush(c)
         p.drawEllipse(QRectF(cx - 7, cy - 7, 14, 14))
         p.setPen(QColor("white") if dark else QColor("#1a1a1a"))
-        p.drawText(r.adjusted(18, 0, -46, 0), Qt.AlignVCenter | Qt.AlignRight, self.text)
+        tr = r.adjusted(18, 0, -46, 0)
+        txt = p.fontMetrics().elidedText(self.text, Qt.ElideLeft, int(tr.width()))
+        p.drawText(tr, Qt.AlignVCenter | Qt.AlignRight, txt)
 
 
 # ================================================================ small widgets
@@ -968,8 +1000,8 @@ def build_settings(win):
          combo(QUALITY_TEXT, cfg.get("quality", "accurate"),
                lambda q: (cfg.__setitem__("quality", q), eng.save())))
     card(g, "rocket", "تایپ زنده (مدل تلگرام)",
-         "همان‌طور که حرف می‌زنی، همان لحظه تایپ می‌کند",
-         combo(LIVE_TEXT, cfg.get("live_typing", "words"),
+         "کلمه‌ها روی پیام شناور زنده دیده می‌شوند و هر جمله یکجا نوشته می‌شود",
+         combo(LIVE_TEXT, "off" if cfg.get("live_typing", "on") == "off" else "on",
                lambda q: (cfg.__setitem__("live_typing", q), eng.save()), 260))
     card(g, "memo", "فاصله بعد از هر جمله", "جمله‌های پشت سر هم به هم نمی‌چسبند", switch(None, "add_space"))
     card(g, "writing_hand", "علامت‌های فارسی", "تبدیل , ? ; به ، ؟ ؛ و ي/ك عربی به ی/ک فارسی", switch(None, "persian_punct"))
@@ -1910,6 +1942,7 @@ class MainWindow(FluentWindow):
         engine.modelChanged.connect(lambda _n: self.refresh_status())
         engine.hotkeyChanged.connect(lambda _n: self.refresh_status())
         engine.ytTriggered.connect(lambda: self.yt.from_clipboard())
+        engine.liveText.connect(self.overlay.show_live)
 
         self.tray = Tray(self)
         self.tray.show()
@@ -2150,6 +2183,14 @@ def run(tray_mode=False, ui_selftest=None):
                 win.models.verticalScrollBar().setValue(10000)
                 app.processEvents()
                 win.grab().save(f"{ui_selftest}-models-mt.png")
+            engine.state = "recording"
+            win.overlay.show_live("سلام، امروز می‌خواهم یک برنامهٔ جدید برای تبدیل گفتار به متن بنویسم")
+            t = time.time()
+            while time.time() - t < 0.4:
+                app.processEvents()
+            win.overlay.grab().save(f"{ui_selftest}-live.png")
+            win.overlay.hide()
+            engine.state = "ready"
             import ui_yt
             pk = ui_yt.Picker(win.yt, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", autoload=False)
             pk.show_centered()
