@@ -119,8 +119,15 @@ def song_selftest():
         t0 = time.time()
         r = songid.recognize(songid.load_file(path), core.load_config())
         assert r, "no match"
+        lines = [f"OK {r['title']} — {r['artist']} ({time.time()-t0:.1f}s)", str(r['links'])]
+        try:
+            hits = songid.search_by_lyrics("اشکام پایین میاد رو گونم شاید سرنوشت ما همین بود بی تو من تنها بمونم",
+                                           core.load_config())
+            lines.append("LYRICS: " + " | ".join(f"{h['source']}: {h['title']}" for h in hits[:3]))
+        except Exception as e:
+            lines.append(f"LYRICS FAIL {e!r}")
         with open(out, "w", encoding="utf-8") as f:
-            f.write(f"OK {r['title']} — {r['artist']} ({time.time()-t0:.1f}s)\n{r['links']}\n")
+            f.write("\n".join(lines) + "\n")
         return 0
     except Exception:
         with open(out, "w", encoding="utf-8") as f:

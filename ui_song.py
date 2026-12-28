@@ -121,6 +121,78 @@ class ResultCard(CardWidget):
         win.toast("دانلود شروع شد؛ پیشرفتش در «دانلودر یوتیوب» دیده می‌شود", "success", 4000)
 
 
+class LyricsHit(CardWidget):
+    """A song found from the sung words (music site or YouTube)."""
+
+    def __init__(self, win, hit, best=False):
+        super().__init__()
+        self.win, self.hit = win, hit
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(12)
+        w, h = (96, 54) if hit["kind"] == "youtube" else (54, 54)
+        self.cover = QLabel()
+        self.cover.setFixedSize(w, h)
+        self.cover.setStyleSheet("background:%s;border-radius:8px" % ("#2B2B2B" if isDarkTheme() else "#EEEEEE"))
+        lay.addWidget(self.cover)
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        t = StrongBodyLabel(hit["title"])
+        t.setWordWrap(True)
+        t.setAlignment(Qt.AlignRight)
+        src = CaptionLabel(("بهترین تطبیق · " if best else "") + hit["source"])
+        src.setAlignment(Qt.AlignRight)
+        col.addWidget(t)
+        col.addWidget(src)
+        lay.addLayout(col, 1)
+        dl = PrimaryPushButton(FIF.DOWNLOAD, "دانلود") if best else PushButton(FIF.DOWNLOAD, "دانلود")
+        dl.clicked.connect(self.download)
+        op = TransparentToolButton(FIF.LINK)
+        op.setToolTip("باز کردن صفحه")
+        op.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(hit["page"])))
+        lay.addWidget(dl)
+        lay.addWidget(op)
+        if hit.get("cover"):
+            threading.Thread(target=self._load_cover, args=(w, h), daemon=True).start()
+
+    def _load_cover(self, w, h):
+        data = ytdl.fetch_bytes(self.hit["cover"])
+        if data:
+            def ui():
+                pm = QPixmap()
+                if pm.loadFromData(data):
+                    try:
+                        self.cover.setPixmap(rounded_pixmap(pm, w, h, 8))
+                    except RuntimeError:
+                        pass
+            self.win.engine.call(ui)
+
+    def download(self):
+        win, hit = self.win, self.hit
+        if not ytdl.tools_ready():
+            win.switchTo(win.yt_page)
+            win.toast("برای دانلود، اول در همین صفحه «نصب ابزارهای دانلود» را بزن (یک بار).", "warning", 6000)
+            return
+        folder = win.engine.cfg.get("song_folder") or songid.default_music_folder()
+
+        def work():
+            url = hit["page"]
+            if hit["kind"] == "musicfa":
+                try:
+                    url = songid.musicfa_mp3(hit["page"]) or ""
+                except Exception:
+                    log(traceback.format_exc())
+                    url = ""
+                if not url:
+                    win.engine.call(lambda: (QDesktopServices.openUrl(QUrl(hit["page"])),
+                                             win.toast("لینک مستقیم پیدا نشد؛ صفحهٔ آهنگ باز شد", "warning", 4000)))
+                    return
+            win.engine.call(lambda: (win.yt.add(url, "audio", {"title": hit["title"]}, folder),
+                                     win.toast("دانلود شروع شد؛ پیشرفتش در «دانلودر یوتیوب» دیده می‌شود",
+                                               "success", 4000)))
+        threading.Thread(target=work, daemon=True).start()
+
+
 def build_songfinder(win):
     eng = win.engine
     cfg = eng.cfg
@@ -155,6 +227,18 @@ def build_songfinder(win):
     ll.addWidget(go)
     lay.addWidget(lc)
 
+    sc = CardWidget()
+    sl = QHBoxLayout(sc)
+    sl.setContentsMargins(16, 10, 16, 10)
+    sl.addWidget(Emoji("magnifying_glass_tilted_right", 26))
+    query = LineEdit()
+    query.setPlaceholderText("اسم آهنگ یا یک تکه از شعرش را بنویس (برای آهنگ‌های ایرانی عالی است)")
+    query.setClearButtonEnabled(True)
+    qgo = PushButton(FIF.SEARCH, "بگرد")
+    sl.addWidget(query, 1)
+    sl.addWidget(qgo)
+    lay.addWidget(sc)
+
     status_row = QHBoxLayout()
     ring = IndeterminateProgressRing()
     ring.setFixedSize(26, 26)
@@ -180,8 +264,9 @@ def build_songfinder(win):
     for s in cfg.get("song_recent", [])[:15]:
         hist.addWidget(ResultCard(win, s, big=False))
     empty.setVisible(not cfg.get("song_recent"))
-    note = CaptionLabel("شناسایی با سرویس رایگان Shazam (کتابخانهٔ متن‌باز shazamio) انجام می‌شود و اینترنت لازم دارد؛ "
-                        "فقط چند ثانیه از صدا فرستاده می‌شود. فایل آهنگ‌ها در پوشهٔ Music ذخیره می‌شود.")
+    note = CaptionLabel("اول با سرویس رایگان Shazam می‌گردد؛ اگر نشناخت (مثل خیلی از آهنگ‌های ایرانی)، شعر آهنگ را "
+                        "با مدل فارسی خود تایپینو روی کامپیوترت می‌نویسد و در یوتیوب و موزیکفا دنبالش می‌گردد. "
+                        "اینترنت لازم است؛ فایل آهنگ‌ها در پوشهٔ Music ذخیره می‌شود.")
     note.setWordWrap(True)
     lay.addWidget(note)
     lay.addStretch(1)
@@ -190,15 +275,64 @@ def build_songfinder(win):
         state["busy"] = on
         ring.setVisible(on)
         status.setText(text)
-        for b in (b_sys, b_file, b_mic, go):
+        for b in (b_sys, b_file, b_mic, go, qgo):
             b.setEnabled(not on)
 
-    def show(song):
+    def clear_results():
         while result_holder.count():
-            w = result_holder.takeAt(0).widget()
+            it = result_holder.takeAt(0)
+            w = it.widget()
             if w:
                 w.deleteLater()
+
+    def show_hits(hits, heard, intro_text):
+        clear_results()
+        head = StrongBodyLabel("\u200f" + intro_text)
+        head.setWordWrap(True)
+        result_holder.addWidget(head)
+        if heard:
+            hc = CardWidget()
+            hl = QHBoxLayout(hc)
+            hl.setContentsMargins(14, 8, 14, 8)
+            hl.addWidget(CaptionLabel("شعری که شنیدم:"))
+            he = LineEdit()
+            he.setText(heard)
+            he.setToolTip("اگر کلمه‌ای اشتباه است درستش کن و «دوباره بگرد» را بزن")
+            again = PushButton(FIF.SYNC, "دوباره بگرد")
+            again.clicked.connect(lambda: lyrics_search(he.text().strip()))
+            he.returnPressed.connect(lambda: lyrics_search(he.text().strip()))
+            hl.addWidget(he, 1)
+            hl.addWidget(again)
+            result_holder.addWidget(hc)
+        if not hits:
+            result_holder.addWidget(BodyLabel("چیزی پیدا نشد. اسم آهنگ یا یک خط از شعرش را در کادر جست‌وجو بنویس."))
+        for i, h in enumerate(hits):
+            result_holder.addWidget(LyricsHit(win, h, best=(i == 0)))
+
+    def lyrics_search(text, heard=None, intro_text="نتیجه‌های جست‌وجو"):
+        if not text or state["busy"]:
+            return
+        set_busy(True, "در حال جست‌وجو...")
+
+        def work():
+            try:
+                hits = songid.search_by_lyrics(text, cfg, lambda m: eng.call(lambda: status.setText(m)))
+                eng.call(lambda: (set_busy(False, ""), show_hits(hits, heard if heard is not None else "", intro_text)))
+            except Exception as e:
+                log(traceback.format_exc())
+                eng.call(lambda: set_busy(False, f"جست‌وجو نشد: {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    qgo.clicked.connect(lambda: lyrics_search(query.text().strip()))
+    query.returnPressed.connect(lambda: lyrics_search(query.text().strip()))
+
+    def show(song):
+        clear_results()
         result_holder.addWidget(ResultCard(win, song, big=True))
+        if state.get("audio") is not None:
+            wrong = PushButton(FIF.QUESTION, "این نیست؟ از روی شعر آهنگ بگرد")
+            wrong.clicked.connect(lambda: by_lyrics(state["audio"], "از روی شعر آهنگ این‌ها پیدا شد:"))
+            result_holder.addWidget(wrong, 0, Qt.AlignRight)
         rec = cfg.setdefault("song_recent", [])
         rec[:] = [r for r in rec if r.get("query") != song["query"]]
         rec.insert(0, song)
@@ -207,21 +341,59 @@ def build_songfinder(win):
         hist.insertWidget(0, ResultCard(win, song, big=False))
         empty.hide()
 
+    def lyrics_hits(audio):
+        """Sung words -> songs (runs in a worker thread)."""
+        eng.call(lambda: status.setText("دارم شعر آهنگ را می‌نویسم..."))
+        heard = songid.transcribe_lyrics(audio, eng.tr)
+        log(f"lyrics heard: {heard}")
+        if len(songid._words(heard)) < 3:
+            return heard, []
+        hits = songid.search_by_lyrics(heard, cfg, lambda m: eng.call(lambda: status.setText(m)))
+        return heard, hits
+
+    def by_lyrics(audio, intro_text):
+        if state["busy"]:
+            return
+        set_busy(True, "دارم شعر آهنگ را می‌نویسم...")
+
+        def work():
+            try:
+                heard, hits = lyrics_hits(audio)
+                eng.call(lambda: (set_busy(False, ""), show_hits(hits, heard, intro_text)))
+            except Exception as e:
+                log(traceback.format_exc())
+                eng.call(lambda: set_busy(False, str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
     def run(get_audio, what):
         def work():
             try:
                 audio = get_audio()
+                state["audio"] = audio
                 eng.call(lambda: status.setText("در حال شناسایی آهنگ..."))
-                song = songid.recognize(audio, cfg, lambda i, n: eng.call(
-                    lambda: status.setText(fa_digits(f"در حال شناسایی آهنگ... (تلاش {i} از {n})") if n > 1
-                                           else "در حال شناسایی آهنگ...")))
-
-                def ui():
-                    set_busy(False, "" if song else "آهنگی پیدا نشد. یک تکهٔ واضح‌تر یا طولانی‌تر (۱۰ تا ۲۰ ثانیه) امتحان کن.")
-                    if song:
+                song = None
+                net_err = None
+                try:
+                    song = songid.recognize(audio, cfg, lambda i, n: eng.call(
+                        lambda: status.setText(fa_digits(f"در حال شناسایی آهنگ... (تلاش {i} از {n})") if n > 1
+                                               else "در حال شناسایی آهنگ...")))
+                except Exception as e:
+                    net_err = e
+                    log(f"shazam failed: {e!r}")
+                if song:
+                    def ui():
+                        set_busy(False, "")
                         show(song)
                         win.tray.showMessage("آهنگ پیدا شد 🎵", f"{song['title']} — {song['artist']}")
-                eng.call(ui)
+                    eng.call(ui)
+                    return
+                # Shazam doesn't know it (common for Persian songs): search by the sung words
+                heard, hits = lyrics_hits(audio)
+                intro_text = ("شزم این آهنگ را نشناخت؛ از روی شعرش این‌ها پیدا شد:" if hits else
+                              "شزم این آهنگ را نشناخت و از روی شعرش هم چیزی پیدا نشد.")
+                if net_err is not None and not hits:
+                    intro_text = str(net_err)
+                eng.call(lambda: (set_busy(False, ""), show_hits(hits, heard, intro_text)))
             except Exception as e:
                 log(traceback.format_exc())
                 msg = str(e) or "خطا"
@@ -242,13 +414,13 @@ def build_songfinder(win):
             set_busy(True, "در حال خواندن فایل: " + os.path.basename(path))
             run(lambda: songid.load_file(path), "file")
         elif kind == "system":
-            set_busy(True, "دارم به صدای کامپیوتر گوش می‌دهم... (۱۲ ثانیه) آهنگ باید در حال پخش باشد")
-            run(lambda: songid.record_system(12), "system")
+            set_busy(True, "دارم به صدای کامپیوتر گوش می‌دهم... (۱۵ ثانیه) آهنگ باید در حال پخش باشد")
+            run(lambda: songid.record_system(15), "system")
         elif kind == "mic":
             if eng.state == "recording":
                 return
-            set_busy(True, "دارم با میکروفون گوش می‌دهم... (۱۲ ثانیه)")
-            run(lambda: songid.record_mic(12, cfg.get("mic", "")), "mic")
+            set_busy(True, "دارم با میکروفون گوش می‌دهم... (۱۵ ثانیه)")
+            run(lambda: songid.record_mic(15, cfg.get("mic", "")), "mic")
         elif kind == "link":
             url = link.text().strip()
             if not url.startswith("http"):
@@ -276,4 +448,5 @@ def build_songfinder(win):
     inner.dropEvent = drop
     win.song_start = start
     win.song_show = show
+    win.song_show_hits = show_hits
     return area

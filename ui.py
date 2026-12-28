@@ -2147,11 +2147,13 @@ def run(tray_mode=False, ui_selftest=None):
     if ui_selftest:
         win.show()
         def snap():
-            win.song_show({"title": "Monkeys Spinning Monkeys", "artist": "Kevin MacLeod",
-                           "album": "Monkeys Spinning Monkeys - Single", "year": "2019", "genre": "Soundtrack",
-                           "cover": "", "query": "Kevin MacLeod - Monkeys Spinning Monkeys",
-                           "links": {"youtube": "https://www.youtube.com", "spotify": "https://open.spotify.com",
-                                     "apple": "https://music.apple.com"}})
+            win.song_show_hits([
+                {"title": "دلم گرفته - سیروان خسروی | آلبوم ساعت ۹", "page": "https://www.youtube.com", "cover": "",
+                 "source": "یوتیوب", "kind": "youtube"},
+                {"title": "سیروان خسروی دلم گرفته", "page": "https://music-fa.com", "cover": "",
+                 "source": "موزیکفا", "kind": "musicfa"}],
+                "اشکام پایین میاد رو گونم. شاید سرنوشت ما همین بود. بی تو من تنها بمونم.",
+                "شزم این آهنگ را نشناخت؛ از روی شعرش این‌ها پیدا شد:")
             for page in (win.home, win.yt_page, win.song_page, win.translate_page, win.stats_page, win.dict_page, win.settings, win.models, win.about, win.update_page):
                 win.switchTo(page)
                 t = time.time()

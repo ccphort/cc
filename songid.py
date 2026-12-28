@@ -59,7 +59,7 @@ def _windows(n):
     seg = SEG * SR
     if n <= seg * 1.6:
         return [0]
-    starts = [int(n * f) for f in (0.3, 0.5, 0.1, 0.7, 0.0, 0.85)]
+    starts = [int(n * f) for f in (0.3, 0.5, 0.1, 0.7, 0.0, 0.85, 0.2, 0.4, 0.6, 0.95)]
     out = []
     for s in starts:
         s = max(0, min(s, n - seg))
@@ -196,3 +196,188 @@ def default_music_folder():
         if os.path.isdir(d):
             return d
     return home
+
+
+# ================================================================ lyrics search (for Persian songs Shazam doesn't know)
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+_lyrics_tr = {"tr": None, "name": None}
+
+
+def _get(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "fa,en;q=0.8"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace"), r.geturl()
+
+
+def lyrics_model_name():
+    """Best installed model for sung words: Whisper (handles music better), else the Telegram model."""
+    inst = core.installed_models()
+    for n in ("large-v3", "large-v3-turbo"):
+        if n in inst:
+            return n
+    for n in inst:
+        if not core.is_tinyasr(n):
+            return n
+    for n in ("tg-fa", "tg-en-fa"):
+        if n in inst:
+            return n
+    return None
+
+
+def transcribe_lyrics(audio, engine_tr=None):
+    """The sung words of a clip (Persian). Uses its own model instance so dictation isn't disturbed."""
+    import numpy as np
+    name = lyrics_model_name()
+    if not name:
+        raise RuntimeError("برای جست‌وجو با شعر آهنگ، یک مدل گفتار (از صفحهٔ «مدل‌ها») لازم است")
+    if engine_tr is not None and engine_tr.name == name:
+        tr = engine_tr
+    else:
+        if _lyrics_tr["name"] != name:
+            t = core.Transcriber()
+            t.load(name)
+            _lyrics_tr.update(tr=t, name=name)
+        tr = _lyrics_tr["tr"]
+    start = int(len(audio) * 0.25) if len(audio) > SR * 90 else 0     # skip long intros
+    a = audio[start: start + SR * 60].astype("float32")
+    peak = float(np.max(np.abs(a))) if len(a) else 0
+    if peak > 0:
+        a = a / peak * 0.9
+    if tr.tiny:
+        return tr.transcribe(a, beam_size=5)
+    with tr.lock:
+        segs, _ = tr.model.transcribe(a, language="fa", task="transcribe", beam_size=5, vad_filter=False,
+                                      condition_on_previous_text=False, without_timestamps=True,
+                                      no_speech_threshold=0.9)
+        text = " ".join(s.text for s in segs)
+    return core.clean_text(text, True)
+
+
+_STOP = set("و در به از که را با این آن یه یک تو من ما رو هم ای اون این‌ها دیگه چی ها می".split())
+
+
+def _words(text, fold=True):
+    t = core.clean_text(text or "", True).replace("\u200c", "")
+    if fold:
+        t = t.replace("آ", "ا")
+    return [w for w in re.findall(r"\w+", t) if len(w) > 1]
+
+
+def _queries(text):
+    w = _words(text, fold=False)
+    if not w:
+        return []
+    qs = [" ".join(w[:9])]
+    step = 5
+    for i in range(0, max(1, len(w) - step + 1), 4):
+        q = " ".join(w[i:i + step])
+        if q not in qs:
+            qs.append(q)
+    return qs[:5]
+
+
+def search_musicfa(query):
+    page, _ = _get("https://music-fa.com/search/" + urllib.parse.quote(query))
+    out = []
+    for m in re.finditer(r'<article class="mf_pst"(.*?)</article>', page, re.S):
+        a = m.group(1)
+        t = re.search(r'<h2><a title="([^"]*)"[^>]*href="([^"]+)"', a)
+        if not t:
+            continue
+        cover = re.search(r"data-cover='([^']+)'", a)
+        paras = " ".join(re.sub(r"<.*?>", " ", p) for p in re.findall(r"<p>(.*?)</p>", a, re.S))
+        title = html_unescape(t.group(1)).replace("دانلود آهنگ", "").replace("دانلود", "").strip()
+        out.append({"title": title, "page": t.group(2), "cover": cover.group(1) if cover else "",
+                    "source": "موزیکفا", "text": html_unescape(paras), "kind": "musicfa"})
+    return out
+
+
+def search_youtube(query, cfg, n=5):
+    import json
+    import ytdl
+    if not ytdl.tools_ready():
+        return []
+    for cookie in ytdl.cookie_attempts(cfg):
+        p = subprocess.run(ytdl._base_args(cfg, cookie) + ["--flat-playlist", "-J", f"ytsearch{n}:{query}"],
+                           capture_output=True, env=ytdl._env(), creationflags=ytdl.NO_WINDOW, timeout=90)
+        if p.returncode == 0:
+            break
+    else:
+        return []
+    out = []
+    for e in (json.loads(p.stdout.decode("utf-8", "replace")).get("entries") or []):
+        vid = e.get("id")
+        if not vid:
+            continue
+        thumbs = e.get("thumbnails") or []
+        out.append({"title": e.get("title") or "", "page": f"https://www.youtube.com/watch?v={vid}",
+                    "cover": thumbs[-1]["url"] if thumbs else f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+                    "source": "یوتیوب", "text": (e.get("description") or "") + " " + (e.get("channel") or ""),
+                    "kind": "youtube", "duration": e.get("duration") or 0})
+    return out
+
+
+def html_unescape(s):
+    import html
+    return " ".join(html.unescape(s or "").split())
+
+
+def search_by_lyrics(text, cfg, progress=None):
+    """Songs whose title/lyrics match `text` (sung words or a name), best first."""
+    qs = _queries(text)
+    if not qs:
+        return []
+    found = {}
+    qwords = set(_words(text)) - _STOP
+
+    def add(items, bonus):
+        for it in items:
+            key = it["page"]
+            hay = set(_words(it["title"] + " " + it["text"]))
+            score = len(qwords & hay) + bonus
+            if key in found:
+                found[key]["score"] += 1
+            else:
+                it["score"] = score
+                found[key] = it
+
+    for i, q in enumerate(qs):
+        if progress:
+            progress(f"جست‌وجو در سایت‌های آهنگ... ({i + 1} از {len(qs)})")
+        try:
+            add(search_musicfa(q)[:8], 0.5 if i == 0 else 0)
+        except Exception as e:
+            log(f"musicfa search failed: {e!r}")
+    if progress:
+        progress("جست‌وجو در یوتیوب...")
+    yt = []
+    try:
+        yt = search_youtube(qs[0], cfg)
+    except Exception as e:
+        log(f"youtube search failed: {e!r}")
+    for rank, it in enumerate(yt):
+        # YouTube searches descriptions, where uploaders paste the full lyrics: trust its order
+        add([it], max(0.0, 3.0 - rank))
+    if yt:
+        try:   # look the YouTube hit up on the Persian site too (direct MP3)
+            name = " ".join(_words(re.split(r"[|(\[#]", yt[0]["title"])[0], fold=False)[:6])
+            if name:
+                add(search_musicfa(name)[:4], 0)
+        except Exception as e:
+            log(f"musicfa follow-up failed: {e!r}")
+        top = set(_words(yt[0]["title"])) - _STOP
+        for it in found.values():
+            if it["kind"] == "musicfa" and len(top & set(_words(it["title"]))) >= 2:
+                it["score"] += 3      # the same song on a Persian music site (direct MP3)
+    res = sorted(found.values(), key=lambda r: -r["score"])
+    return [r for r in res if r["score"] > 0][:8] or res[:5]
+
+
+def musicfa_mp3(page_url):
+    """Direct MP3 link (320 if there) from a music-fa song page."""
+    page, _ = _get(page_url)
+    links = sorted(set(re.findall(r"https?://[^\"' <>]+?\.mp3", page)))
+    if not links:
+        return None
+    best = [l for l in links if "320" in l] or links
+    return best[0].replace(" ", "%20")
