@@ -42,6 +42,17 @@ jobs:
           conv\Scripts\ct2-transformers-converter --model openai/whisper-large-v3-turbo --output_dir models/large-v3-turbo --copy_files tokenizer.json preprocessor_config.json --quantization int8 --low_cpu_mem_usage
           dir models\large-v3-turbo
 
+      - name: Build Telegram TinyASR library (tinyasr.dll)
+        run: |
+          rustup update stable
+          git clone https://github.com/dkaraush/tinyasr tinyasr-src
+          cd tinyasr-src
+          git checkout 39021c5372df3d311c9968583c60331e03ab097b
+          cargo rustc --release --features c-api --lib --crate-type cdylib
+          copy target\release\tinyasr.dll ..\tinyasr.dll
+          cd ..
+          dir tinyasr.dll
+
       - name: Build exe with PyInstaller
         run: |
           pyinstaller --noconfirm --clean --windowed --name Typino `
@@ -55,6 +66,7 @@ jobs:
             --collect-all qframelesswindow `
             --hidden-import win32api --hidden-import win32gui --hidden-import win32con `
             --add-data "icon.ico;." `
+            --add-binary "tinyasr.dll;." `
             --add-data "emoji;emoji" `
             --add-data "fonts;fonts" `
             --exclude-module tkinter `
@@ -89,6 +101,14 @@ jobs:
           Get-Content -Encoding UTF8 dist\SedaNevis\selftest-mt.txt
           if ($p.ExitCode -ne 0) { exit 1 }
           Remove-Item dist\SedaNevis\selftest-mt.txt
+
+      - name: Telegram TinyASR self-test
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\SedaNevis\Typino.exe" -ArgumentList "--tg-selftest","$PWD\sample_fa.mp3" -Wait -PassThru
+          Get-Content -Encoding UTF8 dist\SedaNevis\selftest-tg.txt
+          if ($p.ExitCode -ne 0) { Get-Content "$env:APPDATA\SedaNevis\log.txt" -ErrorAction SilentlyContinue; exit 1 }
+          Remove-Item dist\SedaNevis\selftest-tg.txt
 
       - uses: actions/upload-artifact@v4
         with:

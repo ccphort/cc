@@ -5,3 +5,5 @@ build/
 __pycache__/
 conv/
 *.mp3
+libtinyasr.so
+tinyasr.dll

@@ -65,7 +65,38 @@ def mt_selftest():
         return 1
 
 
+def tg_selftest():
+    """Download Telegram's TinyASR Persian model (if needed) and transcribe a sample (CI check)."""
+    out = os.path.join(core.base_dir(), "selftest-tg.txt")
+    try:
+        import threading
+        name = "tg-fa"
+        if not core.model_path(name):
+            ev, res = threading.Event(), {}
+            core.ModelDownloader(name, lambda *a: None,
+                                 lambda ok, msg: (res.update(ok=ok, msg=msg), ev.set())).start()
+            ev.wait()
+            assert res["ok"], res["msg"]
+        sample = sys.argv[sys.argv.index("--tg-selftest") + 1]
+        from faster_whisper import decode_audio
+        audio = decode_audio(sample, sampling_rate=core.SAMPLE_RATE)
+        tr = core.Transcriber()
+        tr.load(name)
+        t0 = time.time()
+        text = tr.transcribe(audio, 5, True, core.INITIAL_PROMPT)
+        assert len(text) > 10, "empty transcript"
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(f"OK model={name} secs={time.time()-t0:.2f}\n{text}\n")
+        return 0
+    except Exception:
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("FAIL\n" + traceback.format_exc())
+        return 1
+
+
 def main():
+    if "--tg-selftest" in sys.argv:
+        sys.exit(tg_selftest())
     if "--mt-selftest" in sys.argv:
         sys.exit(mt_selftest())
     if "--selftest" in sys.argv:

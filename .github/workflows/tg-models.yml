@@ -1,0 +1,29 @@
+name: Publish Telegram TinyASR models
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  tg:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch TinyASR models (pinned commit)
+        run: |
+          git clone https://github.com/dkaraush/tinyasr src
+          cd src && git checkout 39021c5372df3d311c9968583c60331e03ab097b && cd ..
+          mkdir -p m/tg-fa m/tg-en-fa out
+          gunzip -c src/models/fa.tzf.gz > m/tg-fa/model.tzf
+          gunzip -c src/models/en-fa.tzf.gz > m/tg-en-fa/model.tzf
+          for d in tg-fa tg-en-fa; do gunzip -c src/models/silero_vad.onnx.gz > m/$d/silero_vad.onnx; cp src/LICENSE m/$d/LICENSE-tinyasr.txt; done
+          gunzip -c src/models/tinylid.bin.gz > m/tg-en-fa/tinylid.bin
+          python tools/split_model.py m/tg-fa tg-fa out
+          python tools/split_model.py m/tg-en-fa tg-en-fa out
+          ls -l out
+      - name: Upload to models release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload models-v1 out/* --clobber

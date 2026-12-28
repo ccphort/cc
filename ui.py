@@ -918,7 +918,7 @@ class ModelCard(CardWidget):
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(8)
         top = QHBoxLayout()
-        top.addWidget(Emoji({"large-v3-turbo": "high_voltage", "nllb-600m": "globe_with_meridians",
+        top.addWidget(Emoji({"tg-fa": "rocket", "tg-en-fa": "speech_balloon", "large-v3-turbo": "high_voltage", "nllb-600m": "globe_with_meridians",
                              "nllb-1.3b": "brain"}.get(name, "brain"), 44))
         top.addSpacing(8)
         col = QVBoxLayout()
@@ -1006,6 +1006,8 @@ class ModelCard(CardWidget):
                 self.dl = None
                 if ok:
                     self.win.toast(f"{core.ALL_MODELS[self.name]['title']} نصب شد", "success", 4000)
+                    if core.is_tinyasr(self.name) and not core.is_tinyasr(eng.tr.name):
+                        eng.load_model(self.name)
                     if self.is_mt and (eng.mt.name is None or len(core.installed_mt_models()) == 1):
                         eng.cfg["mt_model"] = self.name
                         eng.save()
@@ -1053,6 +1055,10 @@ def build_models(win):
             c = ModelCard(win, n)
             win.model_cards.append(c)
             lay.addWidget(c)
+    tg_note = CaptionLabel("مدل‌های تلگرام: TinyASR ساخت Telegram (متن‌باز، مجوز GPL-3). "
+                           "مدل‌های Turbo و Large-v3: OpenAI Whisper (MIT).")
+    tg_note.setWordWrap(True)
+    lay.addWidget(tg_note)
     mt_note = CaptionLabel("مدل‌های ترجمه: Meta NLLB-200 (مجوز CC-BY-NC، فقط استفادهٔ غیرتجاری). "
                            "بعد از دانلود، ترجمه بدون اینترنت انجام می‌شود.")
     mt_note.setWordWrap(True)

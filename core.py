@@ -12,7 +12,7 @@ import urllib.request
 
 APP_NAME = "SedaNevis"
 APP_TITLE = "تایپینو"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 SAMPLE_RATE = 16000
 AUTHOR = "محمد قاسمی"
 TELEGRAM = "https://t.me/ccphort"
@@ -93,6 +93,12 @@ DEFAULTS = {
 
 # نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
 CHANGELOG = {
+    "1.5.0": [
+        "مدل گفتار به متن تلگرام (TinyASR) اضافه شد: دقیق‌ترین مدل برای فارسی، چند برابر سریع‌تر و فقط حدود ۴۰ مگابایت",
+        "از بخش «مدل‌ها» دکمهٔ دانلود «تلگرام فارسی» را بزن؛ بعد از نصب خودکار فعال می‌شود",
+        "نسخهٔ «تلگرام فارسی + انگلیسی» هم هست که زبان را خودش تشخیص می‌دهد",
+        "کلمه‌های واژه‌نامهٔ شخصی به مدل تلگرام هم داده می‌شود تا درست‌تر بنویسد",
+    ],
     "1.4.0": [
         "🌐 بخش تازهٔ «مترجم»: انگلیسی به فارسی و فارسی به انگلیسی، کاملاً آفلاین",
         "🧠 دو مدل ترجمه در بخش مدل‌ها: «مترجم سریع» و «مترجم دقیق»؛ هر وقت خواستی دانلود و فعال کن",
@@ -311,6 +317,18 @@ def prompt_for(cfg):
 
 # ---------------------------------------------------------------- models
 MODELS = {
+    "tg-fa": {
+        "title": "تلگرام فارسی",
+        "subtitle": "مدل گفتار به متن تلگرام (TinyASR) — دقیق‌ترین برای فارسی، خیلی سریع و فقط ۴۰ مگابایت",
+        "size": "حدود ۴۰ مگابایت",
+        "engine": "tinyasr",
+    },
+    "tg-en-fa": {
+        "title": "تلگرام فارسی + انگلیسی",
+        "subtitle": "همان مدل تلگرام که انگلیسی هم می‌فهمد و زبان را خودش تشخیص می‌دهد",
+        "size": "حدود ۴۰ مگابایت",
+        "engine": "tinyasr",
+    },
     "large-v3-turbo": {
         "title": "Turbo",
         "subtitle": "سریع و دقیق — پیشنهاد برای استفادهٔ روزمره",
@@ -349,9 +367,13 @@ def model_dirs():
 def model_path(name):
     for d in model_dirs():
         p = os.path.join(d, name)
-        if os.path.isfile(os.path.join(p, "model.bin")):
+        if os.path.isfile(os.path.join(p, "model.bin")) or os.path.isfile(os.path.join(p, "model.tzf")):
             return p
     return None
+
+
+def is_tinyasr(name):
+    return MODELS.get(name, {}).get("engine") == "tinyasr"
 
 
 def installed_models():
@@ -551,26 +573,135 @@ def clean_text(text, persian_punct=True):
 INITIAL_PROMPT = "سلام. این یک متن فارسی است، با نقطه‌گذاری درست و نیم‌فاصله."
 
 
+class TinyASR:
+    """Telegram's TinyASR (github.com/dkaraush/tinyasr, GPL-3) through its C API (tinyasr.dll)."""
+
+    def __init__(self, folder, threads=4):
+        import ctypes as C
+        self.C = C
+        lib = resource("tinyasr.dll" if os.name == "nt" else "libtinyasr.so")
+        L = self.L = C.CDLL(lib)
+        vp, cp, sz, u32 = C.c_void_p, C.c_char_p, C.c_size_t, C.c_uint32
+        fp = C.POINTER(C.c_float)
+        for fn, res, args in (
+                ("tinyasr_load_file", vp, [cp, cp, cp, sz]),
+                ("tinyasr_set_threads", None, [vp, u32]),
+                ("tinyasr_lang_count", u32, [vp]),
+                ("tinyasr_lang", cp, [vp, u32]),
+                ("tinyasr_file_new", vp, [vp, cp, u32, cp, sz]),
+                ("tinyasr_file_set_context", None, [vp, cp, cp, cp, C.c_float]),
+                ("tinyasr_file_push", None, [vp, fp, sz]),
+                ("tinyasr_file_finish", None, [vp]),
+                ("tinyasr_file_next", cp, [vp]),
+                ("tinyasr_file_free", None, [vp]),
+                ("tinyasr_free", None, [vp]),
+                ("tinylid_load", vp, [cp, sz]),
+                ("tinylid_free", None, [vp]),
+                ("tinylid_detect", C.c_int32, [vp, fp, sz, cp, cp, sz, fp])):
+            f = getattr(L, fn)
+            f.restype, f.argtypes = res, args
+        err = C.create_string_buffer(512)
+        enc = lambda p: p.encode("utf-8")   # Rust side reads paths as UTF-8
+        self.m = L.tinyasr_load_file(enc(os.path.join(folder, "model.tzf")),
+                                     enc(os.path.join(folder, "silero_vad.onnx")), err, 512)
+        if not self.m:
+            raise RuntimeError("tinyasr: " + err.value.decode("utf-8", "replace"))
+        L.tinyasr_set_threads(self.m, threads)
+        self.langs = [L.tinyasr_lang(self.m, i).decode() for i in range(L.tinyasr_lang_count(self.m))]
+        self.lid = None
+        lid = os.path.join(folder, "tinylid.bin")
+        if len(self.langs) > 1 and os.path.isfile(lid):
+            with open(lid, "rb") as f:
+                d = f.read()
+            self.lid = L.tinylid_load(d, len(d))
+
+    def close(self):
+        if self.lid:
+            self.L.tinylid_free(self.lid)
+        self.L.tinyasr_free(self.m)
+        self.m = self.lid = None
+
+    def _ptr(self, a):
+        return a.ctypes.data_as(self.C.POINTER(self.C.c_float))
+
+    def detect(self, audio):
+        if not self.lid:
+            return self.langs[0]
+        out, p = self.C.create_string_buffer(32), self.C.c_float()
+        r = self.L.tinylid_detect(self.lid, self._ptr(audio), len(audio), ",".join(self.langs).encode(),
+                                  out, 32, self.C.byref(p))
+        return out.value.decode() if r == 1 else self.langs[0]
+
+    def transcribe(self, audio, lang=None, beam=4, context=""):
+        import numpy as np
+        audio = np.ascontiguousarray(audio, dtype=np.float32)
+        if lang not in self.langs:
+            lang = self.detect(audio) if lang is None else self.langs[0]
+        err = self.C.create_string_buffer(512)
+        f = self.L.tinyasr_file_new(self.m, lang.encode(), beam, err, 512)
+        if not f:
+            raise RuntimeError("tinyasr: " + err.value.decode("utf-8", "replace"))
+        words = []
+
+        def drain():
+            while True:
+                r = self.L.tinyasr_file_next(f)
+                if r is None:
+                    return
+                words.extend(json.loads(r.decode("utf-8")))
+        try:
+            if context:
+                self.L.tinyasr_file_set_context(f, None, context.encode("utf-8"), None, 0.0)
+            step = SAMPLE_RATE * 5
+            for i in range(0, len(audio), step):
+                ch = audio[i:i + step]
+                self.L.tinyasr_file_push(f, self._ptr(ch), len(ch))
+                drain()
+            self.L.tinyasr_file_finish(f)
+            drain()
+        finally:
+            self.L.tinyasr_file_free(f)
+        out = ""
+        for w in words:
+            t = w.get("text", "")
+            if t.strip() == "":
+                t = " "
+            out += t if (w.get("join") or not out) else " " + t
+        return " ".join(out.split()), lang
+
+
 class Transcriber:
     def __init__(self):
         self.model = None
+        self.tiny = None
         self.name = None
         self.lock = threading.Lock()
 
     def load(self, name):
-        from faster_whisper import WhisperModel
         path = model_path(name)
         if not path:
             raise FileNotFoundError(name)
         threads = max(4, (os.cpu_count() or 8) // 2)
         with self.lock:
             self.model = None
-            self.model = WhisperModel(path, device="cpu", compute_type="int8",
-                                      cpu_threads=threads, num_workers=1)
+            if self.tiny:
+                self.tiny.close()
+                self.tiny = None
+            if is_tinyasr(name) or os.path.isfile(os.path.join(path, "model.tzf")):
+                self.tiny = TinyASR(path, threads)
+            else:
+                from faster_whisper import WhisperModel
+                self.model = WhisperModel(path, device="cpu", compute_type="int8",
+                                          cpu_threads=threads, num_workers=1)
             self.name = name
         log(f"model loaded: {name} threads={threads}")
 
     def transcribe(self, audio, beam_size=5, persian_punct=True, prompt=None, language="fa"):
+        if self.tiny:
+            ctx = (prompt or "")[len(INITIAL_PROMPT):].strip(" .") if (prompt or "").startswith(INITIAL_PROMPT) else ""
+            with self.lock:
+                text, lang = self.tiny.transcribe(audio, language, max(1, min(beam_size, 8)), ctx)
+            return clean_text(text, persian_punct) if lang == "fa" else text
         if language != "fa":
             prompt = prompt if prompt is not None else ("Hello. This is a clear English sentence."
                                                         if language == "en" else None)
