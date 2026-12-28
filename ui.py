@@ -163,6 +163,7 @@ class Engine(QObject):
     modelChanged = Signal(str)
     hotkeyChanged = Signal(str)
     mtChanged = Signal(str)
+    ytTriggered = Signal()
     _invoke = Signal(object)
 
     def __init__(self, cfg, history, stats=None):
@@ -341,6 +342,49 @@ class Engine(QObject):
         except Exception:
             log(traceback.format_exc())
             self.call(lambda: self.notify.emit("کلید میانبر فعال نشد (log.txt)", "error", 5000))
+
+    def bind_yt_hotkey(self):
+        try:
+            import keyboard
+            if getattr(self, "yt_hook", None) is not None:
+                try:
+                    keyboard.remove_hotkey(self.yt_hook)
+                except Exception:
+                    pass
+                self.yt_hook = None
+            combo = self.cfg.get("yt_hotkey") or "ctrl+alt+d"
+            self.yt_hook = keyboard.add_hotkey(combo, lambda: self.call(self.ytTriggered.emit),
+                                               suppress=False, trigger_on_release=True)
+            log(f"yt hotkey bound: {combo}")
+        except Exception:
+            log(traceback.format_exc())
+
+    def capture_yt_hotkey(self, done):
+        """Wait for a key combination (e.g. ctrl+alt+d), save it; done(name) on the UI thread."""
+        if self.capturing:
+            return
+        self.capturing = True
+
+        def grab():
+            name = self.cfg.get("yt_hotkey") or "ctrl+alt+d"
+            try:
+                import keyboard
+                if getattr(self, "yt_hook", None) is not None:
+                    keyboard.remove_hotkey(self.yt_hook)
+                    self.yt_hook = None
+                combo = keyboard.read_hotkey(suppress=False)
+                if combo and combo not in ("esc", "escape"):
+                    name = combo
+                time.sleep(0.3)
+            except Exception:
+                log(traceback.format_exc())
+            self.cfg["yt_hotkey"] = name
+            self.save()
+            self.capturing = False
+            self.bind_yt_hotkey()
+            self.call(lambda: done(name))
+
+        threading.Thread(target=grab, daemon=True).start()
 
     def capture_hotkey(self, done):
         """Wait for the next key press, save it as the hotkey; done(name) on the UI thread."""
@@ -1757,8 +1801,11 @@ class MainWindow(FluentWindow):
         self.translate_page = build_translate(self)
         self.about = build_about(self)
         self.update_page = build_update(self)
+        import ui_yt
+        self.yt_page = ui_yt.build_downloader(self)
         self.addSubInterface(self.home, emo("house"), "خانه")
         self.addSubInterface(self.translate_page, emo("globe_with_meridians"), "مترجم")
+        self.addSubInterface(self.yt_page, emo("clapper_board"), "دانلودر یوتیوب")
         self.addSubInterface(self.stats_page, emo("bar_chart"), "آمار")
         self.addSubInterface(self.dict_page, emo("books"), "واژه‌نامه")
         self.addSubInterface(self.models, emo("robot"), "مدل‌ها")
@@ -1792,6 +1839,7 @@ class MainWindow(FluentWindow):
         engine.transcribed.connect(self.on_transcribed)
         engine.modelChanged.connect(lambda _n: self.refresh_status())
         engine.hotkeyChanged.connect(lambda _n: self.refresh_status())
+        engine.ytTriggered.connect(lambda: self.yt.from_clipboard())
 
         self.tray = Tray(self)
         self.tray.show()
@@ -1903,6 +1951,9 @@ class MainWindow(FluentWindow):
     def quit_app(self):
         self._quitting = True
         self.engine.unbind()
+        for j in getattr(getattr(self, "yt", None), "jobs", []):
+            if j.get("dl") and j["state"] == "running":
+                j["dl"].cancel()
         self.tray.hide()
         QApplication.quit()
 
@@ -1990,7 +2041,7 @@ def run(tray_mode=False, ui_selftest=None):
     if ui_selftest:
         win.show()
         def snap():
-            for page in (win.home, win.translate_page, win.stats_page, win.dict_page, win.settings, win.models, win.about, win.update_page):
+            for page in (win.home, win.yt_page, win.translate_page, win.stats_page, win.dict_page, win.settings, win.models, win.about, win.update_page):
                 win.switchTo(page)
                 t = time.time()
                 while time.time() - t < 0.8:
@@ -2029,6 +2080,18 @@ def run(tray_mode=False, ui_selftest=None):
                 win.models.verticalScrollBar().setValue(10000)
                 app.processEvents()
                 win.grab().save(f"{ui_selftest}-models-mt.png")
+            import ui_yt
+            pk = ui_yt.Picker(win.yt, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", autoload=False)
+            pk.show_centered()
+            pk.loaded({"title": "نمونهٔ ویدیو برای تست دانلودر تایپینو", "uploader": "Typino", "duration": 754,
+                       "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                       "qualities": [("2160", "4K (2160p)", 812000000), ("1080", "1080p (Full HD)", 210000000),
+                                     ("720", "720p (HD)", 98000000), ("audio", "فقط صدا (MP3)", 12000000)]}, b"")
+            t = time.time()
+            while time.time() - t < 0.6:
+                app.processEvents()
+            pk.grab().save(f"{ui_selftest}-ytpicker.png")
+            pk.close()
             dlg = WhatsNewDialog(win, core.VERSION)
             dlg.show()
             t = time.time()
@@ -2048,6 +2111,7 @@ def run(tray_mode=False, ui_selftest=None):
     if not tray_mode:
         win.show_window()
     engine.bind_hotkey()
+    engine.bind_yt_hotkey()
     engine.load_model()
     if cfg.get("check_updates", True):
         QTimer.singleShot(8000, lambda: win.check_update(True))
