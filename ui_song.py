@@ -6,9 +6,9 @@ import time
 import traceback
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QPixmap, QDesktopServices, QGuiApplication
+from PySide6.QtGui import QColor, QPixmap, QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFileDialog
-from qfluentwidgets import (FluentIcon as FIF, PushButton, PrimaryPushButton, TransparentToolButton, CardWidget,
+from qfluentwidgets import (FluentIcon as FIF, PushButton, PrimaryPushButton, TransparentToolButton, CardWidget, ProgressBar,
                             SubtitleLabel, TitleLabel, BodyLabel, CaptionLabel, StrongBodyLabel, LineEdit,
                             IndeterminateProgressRing, isDarkTheme)
 
@@ -21,6 +21,16 @@ from ui_yt import rounded_pixmap
 
 MEDIA_FILTER = ("صدا و ویدیو (*.mp3 *.m4a *.aac *.wav *.ogg *.opus *.flac *.wma *.amr *.mp4 *.mkv *.webm *.mov "
                 "*.avi *.3gp *.ts *.m4v);;همهٔ فایل‌ها (*)")
+
+
+def song_download(win, url, title, subtitle="", thumb=""):
+    """Download a song; progress shows in the song finder's own «دانلودهای آهنگ» list."""
+    if not ytdl.tools_ready():
+        win.song_need_tools()
+        return
+    folder = win.engine.cfg.get("song_folder") or songid.default_music_folder()
+    win.yt.add(url, "audio", {"title": title}, folder, group="song", extra={"thumb": thumb, "subtitle": subtitle})
+    win.toast("دانلود شروع شد؛ پیشرفتش در «دانلودهای آهنگ» همین صفحه دیده می‌شود", "success", 3500)
 
 
 class SourceButton(CardWidget):
@@ -64,6 +74,10 @@ class ResultCard(CardWidget):
         a.setAlignment(Qt.AlignRight)
         col.addWidget(t)
         col.addWidget(a)
+        if song.get("note") and big:
+            nt = CaptionLabel("✓ " + song["note"])
+            nt.setTextColor(QColor("#2EA043"), QColor("#3FB950"))
+            col.addWidget(nt)
         extra = " · ".join(x for x in (song.get("album"), song.get("year"), song.get("genre")) if x)
         if extra and big:
             e = CaptionLabel(extra)
@@ -109,16 +123,8 @@ class ResultCard(CardWidget):
             self.win.engine.call(ui)
 
     def download(self):
-        win = self.win
-        if not ytdl.tools_ready():
-            win.switchTo(win.yt_page)
-            win.toast("برای دانلود، اول در همین صفحه «نصب ابزارهای دانلود» را بزن (یک بار).", "warning", 6000)
-            return
-        cfg = win.engine.cfg
-        folder = cfg.get("song_folder") or songid.default_music_folder()
-        win.yt.add("ytsearch1:" + self.song["query"], "audio",
-                   {"title": f"{self.song['title']} — {self.song['artist']}"}, folder)
-        win.toast("دانلود شروع شد؛ پیشرفتش در «دانلودر یوتیوب» دیده می‌شود", "success", 4000)
+        song_download(self.win, "ytsearch1:" + self.song["query"], self.song["title"], self.song["artist"],
+                      self.song.get("cover", ""))
 
 
 class LyricsHit(CardWidget):
@@ -170,10 +176,8 @@ class LyricsHit(CardWidget):
     def download(self):
         win, hit = self.win, self.hit
         if not ytdl.tools_ready():
-            win.switchTo(win.yt_page)
-            win.toast("برای دانلود، اول در همین صفحه «نصب ابزارهای دانلود» را بزن (یک بار).", "warning", 6000)
+            win.song_need_tools()
             return
-        folder = win.engine.cfg.get("song_folder") or songid.default_music_folder()
 
         def work():
             url = hit["page"]
@@ -187,9 +191,7 @@ class LyricsHit(CardWidget):
                     win.engine.call(lambda: (QDesktopServices.openUrl(QUrl(hit["page"])),
                                              win.toast("لینک مستقیم پیدا نشد؛ صفحهٔ آهنگ باز شد", "warning", 4000)))
                     return
-            win.engine.call(lambda: (win.yt.add(url, "audio", {"title": hit["title"]}, folder),
-                                     win.toast("دانلود شروع شد؛ پیشرفتش در «دانلودر یوتیوب» دیده می‌شود",
-                                               "success", 4000)))
+            win.engine.call(lambda: song_download(win, url, hit["title"], hit["source"], hit.get("cover", "")))
         threading.Thread(target=work, daemon=True).start()
 
 
@@ -219,7 +221,7 @@ def build_songfinder(win):
     ll.setContentsMargins(16, 10, 16, 10)
     ll.addWidget(Emoji("link", 26))
     link = LineEdit()
-    link.setPlaceholderText("یا لینک ویدیو (یوتیوب و...) را اینجا بچسبان")
+    link.setPlaceholderText("یا لینک ریلز اینستاگرام، تیک‌تاک، یوتیوب یا ساوندکلاد را اینجا بچسبان")
     link.setLayoutDirection(Qt.LeftToRight)
     link.setClearButtonEnabled(True)
     go = PushButton(FIF.SEARCH, "پیدا کن")
@@ -252,18 +254,92 @@ def build_songfinder(win):
     result_holder = QVBoxLayout()
     lay.addLayout(result_holder)
 
-    lay.addSpacing(6)
-    lay.addWidget(StrongBodyLabel("آهنگ‌های پیدا شده"))
-    hist_box = QWidget()
-    hist = QVBoxLayout(hist_box)
-    hist.setContentsMargins(0, 0, 0, 0)
-    hist.setSpacing(8)
-    lay.addWidget(hist_box)
-    empty = CaptionLabel("هنوز آهنگی پیدا نشده.")
-    lay.addWidget(empty)
-    for s in cfg.get("song_recent", [])[:15]:
-        hist.addWidget(ResultCard(win, s, big=False))
-    empty.setVisible(not cfg.get("song_recent"))
+    # ---- tools banner (download tools, installed once; shared with the YouTube downloader)
+    tb = CardWidget()
+    tbl = QVBoxLayout(tb)
+    tbl.setContentsMargins(16, 12, 16, 12)
+    tbr = QHBoxLayout()
+    tbr.addWidget(Emoji("package", 30))
+    tb_text = BodyLabel("برای دانلود آهنگ‌ها، ابزار دانلود یک بار نصب می‌شود (حدود ۱۶۵ مگابایت).")
+    tb_text.setWordWrap(True)
+    tbr.addWidget(tb_text, 1)
+    tb_btn = PrimaryPushButton(FIF.DOWNLOAD, "نصب")
+    tbr.addWidget(tb_btn)
+    tbl.addLayout(tbr)
+    tb_bar = ProgressBar()
+    tb_bar.setRange(0, 1000)
+    tb_bar.hide()
+    tbl.addWidget(tb_bar)
+    tb.setVisible(False)
+    lay.addWidget(tb)
+
+    def need_tools():
+        tb.setVisible(True)
+        win.toast("اول ابزار دانلود را نصب کن (دکمهٔ «نصب» در همین صفحه)", "warning", 4000)
+    win.song_need_tools = need_tools
+
+    def install_tools():
+        def prog(done, total, speed, title):
+            eng.call(lambda: (tb_bar.setValue(int(1000 * done / max(total, 1))),
+                              tb_text.setText(fa_digits(f"در حال نصب: {title}  ·  {done * 100 // max(total, 1)}٪"))))
+
+        def done(ok, msg):
+            def ui():
+                tb_bar.hide()
+                tb_btn.setEnabled(True)
+                if ok:
+                    tb.hide()
+                    win.toast("ابزار دانلود نصب شد", "success", 3000)
+                else:
+                    tb_text.setText("نصب نشد؛ اینترنت یا فیلترشکن را چک کن و دوباره بزن.")
+                if hasattr(win, "yt_refresh_tools"):
+                    win.yt_refresh_tools()
+            eng.call(ui)
+        tb_btn.setEnabled(False)
+        tb_bar.setValue(0)
+        tb_bar.show()
+        state["tools"] = ytdl.ToolsInstaller(prog, done)
+        state["tools"].start()
+    tb_btn.clicked.connect(install_tools)
+
+    # ---- song downloads (own list) + found songs
+    from ui_collection import CollectionView
+    dlv = CollectionView(cfg, eng.save, "song_dl", "دانلودهای آهنگ", "inbox_tray", search=True,
+                         empty_text="هنوز آهنگی دانلود نشده.", caller=eng.call, grid_w=190, default_mode="grid")
+    lay.addWidget(dlv)
+    win.yt.register_view("song", dlv)
+
+    hv = CollectionView(cfg, eng.save, "song_found", "آهنگ‌های پیدا شده", "headphone", search=True,
+                        sorts=[("new", "جدیدترین", lambda i: i.get("time", ""), True),
+                               ("old", "قدیمی‌ترین", lambda i: i.get("time", ""), False),
+                               ("name", "نام آهنگ", lambda i: i.get("title", "").lower(), False),
+                               ("artist", "خواننده", lambda i: i.get("subtitle", "").lower(), False)],
+                        empty_text="هنوز آهنگی پیدا نشده.", caller=eng.call, grid_w=190, default_mode="grid")
+    lay.addWidget(hv)
+
+    def forget_song(song):
+        rec = cfg.get("song_recent", [])
+        rec[:] = [r for r in rec if r.get("query") != song.get("query")]
+        eng.save()
+        render_found()
+
+    def render_found():
+        items = []
+        for sng in cfg.get("song_recent", []):
+            yt_url = sng.get("links", {}).get("youtube", "")
+            items.append({
+                "key": sng.get("query"), "title": sng.get("title", ""), "subtitle": sng.get("artist", ""),
+                "time": sng.get("found", ""), "thumb": sng.get("cover", ""), "thumb_ratio": "square",
+                "emoji": "musical_note",
+                "actions": [(FIF.DOWNLOAD, "دانلود آهنگ کامل", lambda s_=sng: song_download(
+                                win, "ytsearch1:" + s_["query"], s_["title"], s_["artist"], s_.get("cover", "")), "main"),
+                            (FIF.VIDEO, "یوتیوب", lambda u=yt_url: QDesktopServices.openUrl(QUrl(u)), False),
+                            (FIF.COPY, "کپی نام آهنگ", lambda s_=sng: (QGuiApplication.clipboard().setText(s_["query"]),
+                                                                    win.toast("کپی شد", "success", 1200)), False),
+                            (FIF.DELETE, "حذف از فهرست", lambda s_=sng: forget_song(s_), False)],
+                "open": lambda s_=sng: show(s_, remember=False)})
+        hv.set_items(items)
+
     note = CaptionLabel("اول با سرویس رایگان Shazam می‌گردد؛ اگر نشناخت (مثل خیلی از آهنگ‌های ایرانی)، شعر آهنگ را "
                         "با مدل فارسی خود تایپینو روی کامپیوترت می‌نویسد و در یوتیوب و موزیکفا دنبالش می‌گردد. "
                         "اینترنت لازم است؛ فایل آهنگ‌ها در پوشهٔ Music ذخیره می‌شود.")
@@ -326,20 +402,22 @@ def build_songfinder(win):
     qgo.clicked.connect(lambda: lyrics_search(query.text().strip()))
     query.returnPressed.connect(lambda: lyrics_search(query.text().strip()))
 
-    def show(song):
+    def show(song, remember=True):
         clear_results()
         result_holder.addWidget(ResultCard(win, song, big=True))
         if state.get("audio") is not None:
             wrong = PushButton(FIF.QUESTION, "این نیست؟ از روی شعر آهنگ بگرد")
             wrong.clicked.connect(lambda: by_lyrics(state["audio"], "از روی شعر آهنگ این‌ها پیدا شد:"))
             result_holder.addWidget(wrong, 0, Qt.AlignRight)
+        if not remember:
+            return
+        song["found"] = time.strftime("%Y-%m-%d %H:%M:%S")
         rec = cfg.setdefault("song_recent", [])
         rec[:] = [r for r in rec if r.get("query") != song["query"]]
         rec.insert(0, song)
-        del rec[30:]
+        del rec[200:]
         eng.save()
-        hist.insertWidget(0, ResultCard(win, song, big=False))
-        empty.hide()
+        render_found()
 
     def lyrics_hits(audio):
         """Sung words -> songs (runs in a worker thread)."""
@@ -365,9 +443,20 @@ def build_songfinder(win):
                 eng.call(lambda: set_busy(False, str(e)))
         threading.Thread(target=work, daemon=True).start()
 
-    def run(get_audio, what):
+    def run(get_audio, what, url=None):
         def work():
             try:
+                hint = ""
+                if url:
+                    eng.call(lambda: status.setText("در حال خواندن اطلاعات لینک..."))
+                    info = songid.link_info(url, cfg)
+                    hint = " ".join(x for x in (info.get("track") or "", info.get("title") or "") if x)
+                    named = songid.song_from_info(info) if info else None
+                    if named:
+                        state["audio"] = None
+                        eng.call(lambda: (set_busy(False, ""), show(named)))
+                        return
+                    eng.call(lambda: status.setText("در حال گرفتن صدای لینک..."))
                 audio = get_audio()
                 state["audio"] = audio
                 eng.call(lambda: status.setText("در حال شناسایی آهنگ..."))
@@ -389,6 +478,9 @@ def build_songfinder(win):
                     return
                 # Shazam doesn't know it (common for Persian songs): search by the sung words
                 heard, hits = lyrics_hits(audio)
+                if not hits and hint:
+                    eng.call(lambda: status.setText("جست‌وجو با عنوان ویدیو..."))
+                    hits = songid.search_by_lyrics(hint, cfg)
                 intro_text = ("شزم این آهنگ را نشناخت؛ از روی شعرش این‌ها پیدا شد:" if hits else
                               "شزم این آهنگ را نشناخت و از روی شعرش هم چیزی پیدا نشد.")
                 if net_err is not None and not hits:
@@ -426,8 +518,8 @@ def build_songfinder(win):
             if not url.startswith("http"):
                 win.toast("لینک درست نیست", "warning", 2000)
                 return
-            set_busy(True, "در حال گرفتن صدای لینک...")
-            run(lambda: songid.audio_from_link(url, cfg), "link")
+            set_busy(True, "در حال خواندن لینک...")
+            run(lambda: songid.audio_from_link(url, cfg), "link", url=url)
 
     go.clicked.connect(lambda: start("link"))
     link.returnPressed.connect(lambda: start("link"))
@@ -446,6 +538,10 @@ def build_songfinder(win):
             start("file", urls[0])
     inner.dragEnterEvent = drag_enter
     inner.dropEvent = drop
+    render_found()
+    win.song_render_found = render_found
+    if not ytdl.tools_ready():
+        tb.setVisible(True)
     win.song_start = start
     win.song_show = show
     win.song_show_hits = show_hits

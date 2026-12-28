@@ -99,23 +99,106 @@ class YtManager:
             self.add(url, self.cfg.get("yt_quality", "1080"), None)
 
     # ---------- jobs
-    def add(self, url, quality, info, folder=None):
+    def add(self, url, quality, info, folder=None, group="yt", extra=None):
         job = {"url": url, "quality": quality, "title": (info or {}).get("title") or url,
-               "state": "queued", "dl": None, "path": "", "info": info, "folder": folder or self.folder()}
-        job["card"] = JobCard(self, job)
+               "state": "queued", "dl": None, "path": "", "info": info, "folder": folder or self.folder(),
+               "group": group, "id": f"job{time.time_ns()}", "progress": 0, "status": "",
+               "thumb": (info or {}).get("thumbnail") or (extra or {}).get("thumb", ""),
+               "subtitle": (extra or {}).get("subtitle", ""), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
         self.jobs.append(job)
-        self.win.yt_list.insertWidget(0, job["card"])
-        self.win.yt_empty.setVisible(False)
-        self.notify("دانلود شروع شد", f"{job['title']} — {DEFAULT_Q.get(quality, quality)}")
-        if not info:
+        self._status(job)
+        if group == "yt":
+            self.notify("دانلود شروع شد", f"{job['title']} — {DEFAULT_Q.get(quality, quality)}")
+        if not info and group == "yt":
             threading.Thread(target=self._fill_title, args=(job,), daemon=True).start()
+        self.render(group)
         self.pump()
+        return job
+
+    # ---------- collection views (one per group: yt = downloader page, song = song finder)
+    views = {}
+
+    def register_view(self, group, view):
+        self.views[group] = view
+        self.render(group)
+
+    def recent_key(self, group):
+        return "yt_recent" if group == "yt" else "song_downloads"
+
+    def items(self, group):
+        out = []
+        for j in self.jobs:
+            if j["group"] != group or j["state"] == "done":
+                continue
+            acts = []
+            if j["state"] in ("queued", "running"):
+                acts.append((FIF.CLOSE, "لغو دانلود", lambda j=j: self.cancel(j), False))
+            else:
+                acts.append((FIF.SYNC, "دوباره", lambda j=j: self.retry(j), True))
+                acts.append((FIF.DELETE, "پاک کردن از فهرست", lambda j=j: self.drop_job(j), False))
+            out.append({"key": j["id"], "title": j["title"], "subtitle": j.get("subtitle", ""),
+                        "time": j["time"], "thumb": j.get("thumb", ""), "thumb_ratio": "wide" if group == "yt" else "square",
+                        "emoji": "musical_note" if j["quality"] == "audio" else "film_frames",
+                        "state": j["state"], "progress": j.get("progress", 0), "status": j.get("status", ""),
+                        "actions": acts})
+        for r in self.cfg.get(self.recent_key(group), []):
+            path = r.get("path", "")
+            exists = bool(path) and os.path.exists(path)
+            acts = []
+            if exists:
+                acts.append((FIF.PLAY, "پخش", lambda p=path: QDesktopServices.openUrl(QUrl.fromLocalFile(p)), "main"))
+                acts.append((FIF.FOLDER, "نمایش در پوشه", lambda p=path: open_in_folder(p), False))
+            acts.append((FIF.DELETE, "پاک کردن از فهرست (فایل پاک نمی‌شود)",
+                         lambda r=r, g=group: self.forget(g, r), False))
+            q = DEFAULT_Q.get(r.get("quality"), r.get("quality", ""))
+            sub = r.get("subtitle") or q
+            out.append({"key": "r" + (r.get("time", "") + r.get("title", "")), "title": r.get("title", ""),
+                        "subtitle": fa_digits(f"{sub}  ·  {r.get('time', '')[:16]}") + ("" if exists else "  ·  فایل پیدا نشد"),
+                        "time": r.get("time", ""), "thumb": r.get("thumb", ""),
+                        "thumb_ratio": "wide" if group == "yt" else "square",
+                        "emoji": "musical_note" if r.get("quality") == "audio" else "film_frames",
+                        "state": "done", "actions": acts,
+                        "open": (lambda p=path: QDesktopServices.openUrl(QUrl.fromLocalFile(p))) if exists else None})
+        return out
+
+    def render(self, group):
+        v = self.views.get(group)
+        if v is not None:
+            v.set_items(self.items(group))
+
+    def _status(self, job, pct=None, speed="", eta="", stage=""):
+        q = DEFAULT_Q.get(job["quality"], job["quality"])
+        st = job["state"]
+        if st == "running" and pct is not None:
+            s = f"{stage}  ·  {pct:.0f}٪"
+            if speed and "N/A" not in speed:
+                s += f"  ·  {speed.replace('MiB/s', ' مگ/ثانیه').replace('KiB/s', ' کیلو/ثانیه')}"
+            if eta and eta not in ("NA", "N/A", "Unknown"):
+                s += f"  ·  {eta} مانده"
+            job["status"] = fa_digits(s)
+            job["progress"] = int(pct * 10)
+        else:
+            job["status"] = {"queued": f"در صف  ·  {q}", "running": f"شروع دانلود  ·  {q}", "cancelled": "لغو شد",
+                             "error": "دانلود نشد: " + job.get("error", "")}.get(st, "")
+
+    def drop_job(self, job):
+        if job in self.jobs:
+            self.jobs.remove(job)
+        self.render(job["group"])
+
+    def forget(self, group, r):
+        rec = self.cfg.get(self.recent_key(group), [])
+        if r in rec:
+            rec.remove(r)
+            self.eng.save()
+        self.render(group)
 
     def _fill_title(self, job):
         try:
             info = ytdl.probe(job["url"], self.cfg)
             job["title"] = info["title"]
-            self.eng.call(lambda: job["card"].refresh())
+            job["thumb"] = job.get("thumb") or info.get("thumbnail", "")
+            self.eng.call(lambda: self.render(job["group"]))
         except Exception:
             pass
 
@@ -130,10 +213,17 @@ class YtManager:
 
     def start(self, job):
         job["state"] = "running"
-        card = job["card"]
+        self._status(job)
 
         def prog(pct, speed, eta, stage):
-            self.eng.call(lambda: card.progress(pct, speed, eta, stage))
+            def ui():
+                if job["state"] != "running":
+                    return
+                self._status(job, pct, speed, eta, stage)
+                v = self.views.get(job["group"])
+                if v is not None:
+                    v.update_item(job["id"])
+            self.eng.call(ui)
 
         def done(ok, msg):
             def ui():
@@ -146,32 +236,47 @@ class YtManager:
                 else:
                     job["state"], job["error"] = "error", msg
                     self.notify("دانلود نشد", msg, True)
-                card.refresh()
+                self._status(job)
+                self.render(job["group"])
                 self.pump()
             self.eng.call(ui)
 
         job["dl"] = ytdl.Download(job["url"], job["quality"], job["folder"], dict(self.cfg), prog, done)
         job["dl"].start()
-        card.refresh()
+        self.render(job["group"])
 
     def cancel(self, job):
         if job["state"] == "queued":
             job["state"] = "cancelled"
-            job["card"].refresh()
+            self._status(job)
+            self.render(job["group"])
         elif job["dl"]:
             job["dl"].cancel()
 
     def retry(self, job):
         job["state"] = "queued"
-        job["card"].refresh()
+        job["progress"] = 0
+        self._status(job)
+        self.render(job["group"])
         self.pump()
 
     def remember(self, job):
-        rec = self.cfg.setdefault("yt_recent", [])
+        rec = self.cfg.setdefault(self.recent_key(job["group"]), [])
         rec.insert(0, {"title": job["title"], "path": job["path"], "quality": job["quality"],
-                       "url": job["url"], "time": time.strftime("%Y-%m-%d %H:%M")})
-        del rec[30:]
+                       "url": job["url"], "thumb": job.get("thumb", ""), "subtitle": job.get("subtitle", ""),
+                       "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+        del rec[200:]
+        if job in self.jobs:
+            self.jobs.remove(job)
         self.eng.save()
+
+
+def open_in_folder(p):
+    if p and os.path.exists(p) and os.name == "nt":
+        import subprocess
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(p)])
+    else:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(p) if p else os.path.expanduser("~")))
 
 
 # ================================================================ quick picker
@@ -379,114 +484,6 @@ class Picker(QWidget):
 
 
 # ================================================================ job card
-class JobCard(CardWidget):
-    def __init__(self, mgr, job):
-        super().__init__()
-        self.mgr, self.job = mgr, job
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 12, 12, 12)
-        lay.setSpacing(6)
-        top = QHBoxLayout()
-        top.addWidget(Emoji("musical_note" if job["quality"] == "audio" else "film_frames", 30))
-        col = QVBoxLayout()
-        col.setSpacing(2)
-        self.title = BodyLabel("")
-        self.title.setWordWrap(True)
-        self.status = CaptionLabel("")
-        col.addWidget(self.title)
-        col.addWidget(self.status)
-        top.addLayout(col, 1)
-        self.open_btn = PushButton(FIF.PLAY, "پخش")
-        self.folder_btn = TransparentToolButton(FIF.FOLDER)
-        self.folder_btn.setToolTip("باز کردن پوشه")
-        self.retry_btn = PushButton(FIF.SYNC, "دوباره")
-        self.cancel_btn = TransparentToolButton(FIF.CLOSE)
-        self.cancel_btn.setToolTip("لغو دانلود")
-        self.remove_btn = TransparentToolButton(FIF.DELETE)
-        self.remove_btn.setToolTip("پاک کردن از فهرست (فایل پاک نمی‌شود)")
-        for b in (self.open_btn, self.folder_btn, self.retry_btn, self.cancel_btn, self.remove_btn):
-            top.addWidget(b, 0, Qt.AlignVCenter)
-        lay.addLayout(top)
-        self.bar = ProgressBar()
-        self.bar.setRange(0, 1000)
-        lay.addWidget(self.bar)
-        self.open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(job["path"])))
-        self.folder_btn.clicked.connect(self.open_folder)
-        self.retry_btn.clicked.connect(lambda: mgr.retry(job))
-        self.cancel_btn.clicked.connect(lambda: mgr.cancel(job))
-        self.remove_btn.clicked.connect(self.remove)
-        self.refresh()
-
-    def open_folder(self):
-        p = self.job.get("path")
-        if p and os.path.exists(p) and os.name == "nt":
-            import subprocess
-            subprocess.Popen(["explorer", "/select,", os.path.normpath(p)])
-        else:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(self.job["folder"]))
-
-    def remove(self):
-        if self.job in self.mgr.jobs:
-            self.mgr.jobs.remove(self.job)
-        self.setParent(None)
-        self.deleteLater()
-        self.mgr.win.yt_empty.setVisible(not self.mgr.jobs and not self.mgr.win.yt_recent_has)
-
-    def progress(self, pct, speed, eta, stage):
-        if self.job["state"] != "running":
-            return
-        self.bar.setValue(int(pct * 10))
-        s = f"{stage}  ·  {pct:.0f}٪"
-        if speed and "N/A" not in speed:
-            s += f"  ·  {speed.replace('MiB/s', ' مگ/ثانیه').replace('KiB/s', ' کیلو/ثانیه')}"
-        if eta and eta not in ("NA", "N/A", "Unknown"):
-            s += f"  ·  {eta} مانده"
-        self.status.setText(fa_digits(s))
-
-    def refresh(self):
-        j = self.job
-        st = j["state"]
-        self.title.setText(j["title"])
-        q = DEFAULT_Q.get(j["quality"], j["quality"])
-        self.status.setText({
-            "queued": f"در صف  ·  {q}",
-            "running": f"شروع دانلود  ·  {q}",
-            "done": f"✓ دانلود شد  ·  {q}  ·  {os.path.basename(j.get('path') or '')}",
-            "cancelled": "لغو شد",
-            "error": "دانلود نشد: " + j.get("error", ""),
-        }.get(st, st))
-        self.bar.setVisible(st in ("running", "queued"))
-        if st == "done":
-            self.bar.setValue(1000)
-        self.open_btn.setVisible(st == "done")
-        self.folder_btn.setVisible(st == "done")
-        self.retry_btn.setVisible(st in ("error", "cancelled"))
-        self.cancel_btn.setVisible(st in ("queued", "running"))
-        self.remove_btn.setVisible(st in ("done", "error", "cancelled"))
-
-
-class RecentCard(CardWidget):
-    def __init__(self, item):
-        super().__init__()
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 8, 10, 8)
-        lay.addWidget(Emoji("musical_note" if item.get("quality") == "audio" else "film_frames", 24))
-        col = QVBoxLayout()
-        col.setSpacing(0)
-        t = BodyLabel(item["title"])
-        t.setWordWrap(True)
-        m = CaptionLabel(fa_digits(f"{item['time']}  ·  {DEFAULT_Q.get(item.get('quality'), item.get('quality'))}"))
-        col.addWidget(t)
-        col.addWidget(m)
-        lay.addLayout(col, 1)
-        path = item.get("path", "")
-        b = TransparentToolButton(FIF.PLAY)
-        b.setToolTip("پخش")
-        b.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
-        b.setEnabled(bool(path) and os.path.exists(path))
-        lay.addWidget(b)
-
-
 # ================================================================ page
 def build_downloader(win):
     eng = win.engine
@@ -622,6 +619,14 @@ def build_downloader(win):
     ml.addWidget(go)
     lay.addWidget(mc)
 
+    # ---- downloads
+    from ui_collection import CollectionView
+    lay.addSpacing(4)
+    dv = CollectionView(cfg, eng.save, "yt", "دانلودها", "inbox_tray", search=True,
+                        empty_text="هنوز چیزی دانلود نشده.", caller=eng.call, grid_w=230, default_mode="grid")
+    lay.addWidget(dv)
+    win.yt.register_view("yt", dv)
+
     # ---- settings
     g = SettingCardGroup("تنظیمات دانلودر")
 
@@ -730,22 +735,5 @@ def build_downloader(win):
          px)
     lay.addWidget(g)
 
-    # ---- list
-    lay.addSpacing(6)
-    lay.addWidget(StrongBodyLabel("دانلودها"))
-    holder = QWidget()
-    win.yt_list = QVBoxLayout(holder)
-    win.yt_list.setContentsMargins(0, 0, 0, 0)
-    win.yt_list.setSpacing(8)
-    lay.addWidget(holder)
-    recent = cfg.get("yt_recent", [])
-    win.yt_recent_has = bool(recent)
-    win.yt_empty = CaptionLabel("هنوز چیزی دانلود نشده.")
-    win.yt_empty.setVisible(not recent)
-    lay.addWidget(win.yt_empty)
-    if recent:
-        lay.addWidget(CaptionLabel("دانلودهای قبلی"))
-        for it in recent[:15]:
-            lay.addWidget(RecentCard(it))
     lay.addStretch(1)
     return area

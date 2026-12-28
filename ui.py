@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
                                QSystemTrayIcon, QFrame, QSizePolicy, QBoxLayout, QFileDialog)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
-from qfluentwidgets import (FluentWindow, FluentIcon as FIF, NavigationItemPosition, ScrollArea,
+from qfluentwidgets import (FlowLayout, FluentWindow, FluentIcon as FIF, NavigationItemPosition, ScrollArea,
                             SettingCardGroup, SettingCard, SwitchButton, ComboBox, PushButton,
                             PrimaryPushButton, TransparentPushButton, TransparentToolButton,
                             ToolButton, CardWidget, SimpleCardWidget, TitleLabel, SubtitleLabel,
@@ -67,6 +67,10 @@ ACCENTS = {"orange": ("نارنجی", "#FF7A1A"), "windows": ("رنگ ویندو
 
 def emo(name):
     return QIcon(core.resource(f"emoji/{name}.png"))
+
+
+def emoji_pixmap(name, size):
+    return QIcon(core.resource(f"emoji/{name}.png")).pixmap(size, size)
 
 
 class Emoji(QLabel):
@@ -807,68 +811,52 @@ def build_home(win):
         row.addWidget(w)
     lay.addLayout(row)
 
-    # history header
-    hh = QHBoxLayout()
-    hh.addWidget(Emoji("card_index_dividers", 26))
-    hh.addWidget(SubtitleLabel("تاریخچه"))
-    hh.addStretch(1)
-    search = SearchLineEdit()
-    search.setPlaceholderText("جست‌وجو در متن‌ها...")
-    search.setFixedWidth(240)
-    hh.addWidget(search)
-    export_btn = TransparentPushButton(FIF.SAVE, "ذخیره در فایل")
-    hh.addWidget(export_btn)
-    clear_btn = TransparentPushButton(FIF.DELETE, "پاک کردن همه")
-    hh.addWidget(clear_btn)
+    # history: a collection with list / grid / icons / text views
+    from ui_collection import CollectionView
     lay.addSpacing(6)
-    lay.addLayout(hh)
-
-    win.hist_box = QVBoxLayout()
-    win.hist_box.setSpacing(8)
-    lay.addLayout(win.hist_box)
-    win.hist_empty = BodyLabel("هنوز چیزی ننوشتی. کلید میانبر را نگه دار و حرف بزن؛ هر چه بگویی اینجا هم می‌ماند.")
-    win.hist_empty.setWordWrap(True)
-    win.hist_empty.setTextColor(QColor(120, 120, 120), QColor(160, 160, 160))
-    lay.addWidget(win.hist_empty)
+    hv = CollectionView(eng.cfg, eng.save, "history", "تاریخچه", "card_index_dividers", search=True,
+                        sorts=[("new", "جدیدترین", lambda i: i.get("time", ""), True),
+                               ("old", "قدیمی‌ترین", lambda i: i.get("time", ""), False),
+                               ("long", "طولانی‌ترین", lambda i: len(i.get("text", "")), True),
+                               ("short", "کوتاه‌ترین", lambda i: len(i.get("text", "")), False)],
+                        empty_text="هنوز چیزی ننوشتی. کلید میانبر را نگه دار و حرف بزن؛ هر چه بگویی اینجا هم می‌ماند.",
+                        caller=eng.call, grid_w=250, default_mode="list")
+    export_btn = TransparentToolButton(FIF.SAVE)
+    export_btn.setToolTip("ذخیره در فایل")
+    clear_btn = TransparentToolButton(FIF.DELETE)
+    clear_btn.setToolTip("پاک کردن همه")
+    hv.extra.addWidget(export_btn)
+    hv.extra.addWidget(clear_btn)
+    lay.addWidget(hv)
     lay.addStretch(1)
 
     def copy_item(item):
         QGuiApplication.clipboard().setText(item["text"])
         win.toast("کپی شد", "success", 1500)
 
-    def delete_card(c):
-        eng.history.remove(c.item)
-        c.setParent(None)
-        c.deleteLater()
-        refresh_empty()
+    def delete_item(item):
+        eng.history.remove(item)
+        render_history()
 
-    def refresh_empty():
-        q = search.text().strip()
-        shown = 0
-        for i in range(win.hist_box.count()):
-            w = win.hist_box.itemAt(i).widget()
-            if w:
-                vis = not q or q in w.item["text"]
-                w.setVisible(vis)
-                shown += vis
-        win.hist_empty.setText("چیزی پیدا نشد." if q else
-                               "هنوز چیزی ننوشتی. کلید میانبر را نگه دار و حرف بزن؛ هر چه بگویی اینجا هم می‌ماند.")
-        win.hist_empty.setVisible(shown == 0)
+    def render_history():
+        items = []
+        for n, it in enumerate(eng.history.items[:500]):
+            items.append({"key": f"h{n}{it['time']}", "text": it["text"],
+                          "subtitle": fa_digits(f"{it['time']}  ·  {it['audio']} ثانیه صدا"),
+                          "time": it["time"] + f"{10**6 - n:07d}",
+                          "actions": [(FIF.COPY, "کپی", lambda it=it: copy_item(it), False),
+                                      (FIF.DELETE, "حذف", lambda it=it: delete_item(it), False)],
+                          "open": lambda it=it: copy_item(it)})
+        hv.set_items(items)
         win.stat_words.set_value(fa_digits(eng.stats.today()))
         if hasattr(win, "refresh_stats"):
             win.refresh_stats()
 
     def add_card(item, top=True):
-        c = HistoryCard(item, copy_item, delete_card)
-        if top:
-            win.hist_box.insertWidget(0, c)
-        else:
-            win.hist_box.addWidget(c)
-        while win.hist_box.count() > 60:
-            w = win.hist_box.takeAt(win.hist_box.count() - 1).widget()
-            if w:
-                w.deleteLater()
-        refresh_empty()
+        render_history()
+
+    def refresh_empty():
+        render_history()
 
     def clear_all():
         if not eng.history.items:
@@ -878,11 +866,7 @@ def build_home(win):
         box.cancelButton.setText("نه")
         if box.exec():
             eng.history.clear()
-            while win.hist_box.count():
-                w = win.hist_box.takeAt(0).widget()
-                if w:
-                    w.deleteLater()
-            refresh_empty()
+            render_history()
 
     def export_all():
         if not eng.history.items:
@@ -898,10 +882,7 @@ def build_home(win):
 
     clear_btn.clicked.connect(clear_all)
     export_btn.clicked.connect(export_all)
-    search.textChanged.connect(lambda _t: refresh_empty())
-    for it in eng.history.items[:60]:
-        add_card(it, top=False)
-    refresh_empty()
+    render_history()
     win.add_history_card = add_card
     return area
 
@@ -1060,35 +1041,43 @@ class ModelCard(CardWidget):
         self.dl = None
         info = core.ALL_MODELS[name]
         self.is_mt = name in core.MT_MODELS
+        self.setMinimumHeight(170)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 16, 20, 16)
-        lay.setSpacing(8)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(6)
         top = QHBoxLayout()
-        top.addWidget(Emoji({"tg-fa": "rocket", "tg-en-fa": "speech_balloon", "large-v3-turbo": "high_voltage", "nllb-600m": "globe_with_meridians",
-                             "nllb-1.3b": "brain"}.get(name, "brain"), 44))
-        top.addSpacing(8)
+        top.setSpacing(10)
+        top.addWidget(Emoji({"tg-fa": "rocket", "tg-en-fa": "speech_balloon", "large-v3-turbo": "high_voltage",
+                             "nllb-600m": "globe_with_meridians", "nllb-1.3b": "brain"}.get(name, "brain"), 38))
         col = QVBoxLayout()
-        col.setSpacing(2)
-        col.addWidget(SubtitleLabel(info["title"] if self.is_mt else "مدل " + info["title"]))
-        sub = BodyLabel(info["subtitle"])
-        sub.setWordWrap(True)
-        col.addWidget(sub)
+        col.setSpacing(0)
+        col.addWidget(StrongBodyLabel(info["title"] if self.is_mt else "مدل " + info["title"]))
         self.status = CaptionLabel("")
         col.addWidget(self.status)
         top.addLayout(col, 1)
-        self.use_btn = PrimaryPushButton("استفاده")
-        self.dl_btn = PrimaryPushButton(FIF.DOWNLOAD, "دانلود و نصب")
-        self.cancel_btn = PushButton(FIF.PAUSE, "توقف")
         self.del_btn = TransparentToolButton(FIF.DELETE)
         self.del_btn.setToolTip("حذف مدل")
-        for b in (self.use_btn, self.dl_btn, self.cancel_btn, self.del_btn):
-            top.addWidget(b, 0, Qt.AlignVCenter)
+        top.addWidget(self.del_btn, 0, Qt.AlignTop)
         lay.addLayout(top)
+        sub = CaptionLabel(info["subtitle"])
+        sub.setWordWrap(True)
+        sub.setTextColor(QColor(110, 110, 110), QColor(170, 170, 170))
+        lay.addWidget(sub)
+        lay.addStretch(1)
         self.bar = ProgressBar()
         self.bar.setRange(0, 1000)
         self.bar_text = CaptionLabel("")
+        self.bar_text.setWordWrap(True)
         lay.addWidget(self.bar)
         lay.addWidget(self.bar_text)
+        btns = QHBoxLayout()
+        self.use_btn = PrimaryPushButton("استفاده")
+        self.dl_btn = PrimaryPushButton(FIF.DOWNLOAD, "دانلود و نصب")
+        self.cancel_btn = PushButton(FIF.PAUSE, "توقف")
+        for b in (self.use_btn, self.dl_btn, self.cancel_btn):
+            btns.addWidget(b)
+        btns.addStretch(1)
+        lay.addLayout(btns)
         self.use_btn.clicked.connect(self.use)
         self.dl_btn.clicked.connect(self.start_download)
         self.cancel_btn.clicked.connect(self.stop_download)
@@ -1197,10 +1186,16 @@ def build_models(win):
     for title, names in (("گفتار به متن", core.MODELS), ("مترجم انگلیسی و فارسی", core.MT_MODELS)):
         lay.addSpacing(6)
         lay.addWidget(StrongBodyLabel(title))
+        box = QWidget()
+        box.setLayoutDirection(Qt.RightToLeft)
+        from ui_collection import GridFlow
+        fl = GridFlow(box, 300, 12, stretch=True)
+        fl.setContentsMargins(0, 0, 0, 0)
         for n in names:
             c = ModelCard(win, n)
             win.model_cards.append(c)
-            lay.addWidget(c)
+            fl.addWidget(c)
+        lay.addWidget(box)
     tg_note = CaptionLabel("مدل‌های تلگرام: TinyASR ساخت Telegram (متن‌باز، مجوز GPL-3). "
                            "مدل‌های Turbo و Large-v3: OpenAI Whisper (MIT).")
     tg_note.setWordWrap(True)
@@ -2154,12 +2149,42 @@ def run(tray_mode=False, ui_selftest=None):
                  "source": "موزیکفا", "kind": "musicfa"}],
                 "اشکام پایین میاد رو گونم. شاید سرنوشت ما همین بود. بی تو من تنها بمونم.",
                 "شزم این آهنگ را نشناخت؛ از روی شعرش این‌ها پیدا شد:")
+            eng = win.engine
+            # demo data for the collection views
+            for i, (t_, a_) in enumerate([("Monkeys Spinning Monkeys", "Kevin MacLeod"), ("دلم گرفته", "سیروان خسروی"),
+                                          ("هوای گریه", "همایون شجریان"), ("چشم‌های خیس من", "محسن یگانه"),
+                                          ("Sneaky Snitch", "Kevin MacLeod")]):
+                eng.cfg.setdefault("song_recent", []).append({"title": t_, "artist": a_, "query": f"{a_} - {t_}",
+                                                              "cover": "", "links": {}, "found": f"2026-12-2{i} 10:00:00"})
+                eng.cfg.setdefault("yt_recent", []).append({"title": f"ویدیوی نمونهٔ {i + 1} — {t_}", "path": "",
+                                                            "quality": "1080", "url": "", "time": f"2026-12-2{i} 10:00:00"})
+            for t_ in ("سلام، امروز می‌خواهم یک برنامه جدید برای تبدیل گفتار به متن بنویسم که کاملا آفلاین کار کند.",
+                       "لطفا فایل گزارش را تا فردا صبح برای مدیر پروژه بفرستید.", "جلسه ساعت سه بعد از ظهر است."):
+                eng.history.add(t_, 5.2, 0.3)
+            win.add_history_card(None)
+            win.yt.render("yt")
+            win.song_render_found()
+            win.yt.pump = lambda: None
+            win.yt.notify = lambda *a, **k: None
+            job = win.yt.add("https://example.invalid/x.mp3", "audio", {"title": "سیروان خسروی دلم گرفته"},
+                             "/tmp", group="song", extra={"subtitle": "موزیکفا"})
+            job["state"] = "running"
+            job["dl"] = None
+            win.yt._status(job, 42.0, "1.2MiB/s", "00:12", "دانلود صدا")
+            win.yt.render("song")
             for page in (win.home, win.yt_page, win.song_page, win.translate_page, win.stats_page, win.dict_page, win.settings, win.models, win.about, win.update_page):
                 win.switchTo(page)
                 t = time.time()
                 while time.time() - t < 0.8:
                     app.processEvents()
                 win.grab().save(f"{ui_selftest}-{page.objectName()}.png")
+                if page in (win.home, win.yt_page, win.song_page, win.models):
+                    inner = page.widget()
+                    from PySide6.QtGui import QPixmap as _QP
+                    pm = _QP(inner.size())
+                    pm.fill(QColor(32, 32, 32))
+                    inner.render(pm)
+                    pm.save(f"{ui_selftest}-{page.objectName()}-full.png")
             setTheme(Theme.LIGHT)
             app.processEvents()
             win.switchTo(win.home)

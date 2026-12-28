@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import traceback
 import urllib.parse
 import urllib.request
@@ -113,18 +114,54 @@ def recognize(audio, cfg, progress=None):
 
     async def run():
         nonlocal last_err
-        shazam = Shazam(language="en-US", endpoint_country="US")
+        try:
+            from shazamio.client import HTTPClient
+            from aiohttp_retry import ExponentialRetry
+            client = HTTPClient(retry_options=ExponentialRetry(attempts=2, start_timeout=0.5, max_timeout=2))
+            shazam = Shazam(language="en-US", endpoint_country="US", http_client=client)
+        except Exception:
+            shazam = Shazam(language="en-US", endpoint_country="US")
+        t_end = time.time() + 60          # never keep the user waiting more than a minute
+
+        async def ask(chunk):
+            if time.time() > t_end:
+                raise TimeoutError("time budget")
+            await asyncio.sleep(0.25)       # be gentle: rapid-fire requests get rate-limited
+            return await asyncio.wait_for(shazam.recognize(_wav_bytes(chunk), proxy=proxy), 15)
         for i, s in enumerate(wins):
             if progress:
                 progress(i + 1, len(wins))
             chunk = audio[s:s + SEG * SR] if len(wins) > 1 else audio[:SEG * 2 * SR]
             try:
-                r = await shazam.recognize(_wav_bytes(chunk), proxy=proxy)
+                r = await ask(chunk)
             except Exception as e:
+                if time.time() > t_end:
+                    return None
                 last_err = e
                 log(f"shazam try {i}: {e!r}")
                 continue
             if r.get("track"):
+                return r["track"]
+        # Instagram/TikTok edits are often sped up or slowed down: undo the speed change and try again
+        import numpy as np
+        base = audio[wins[0]:wins[0] + SEG * SR] if len(wins) > 1 else audio[:SEG * 2 * SR]
+        variants = (1.2, 1.1, 1.25, 1.3, 0.9, 0.85, 0.8)       # playback speed of the clip
+        for k, f in enumerate(variants):
+            if progress:
+                progress(len(wins) + k + 1, len(wins) + len(variants))
+            n2 = int(len(base) * f)          # slowing a sped-up clip by f restores the original
+            if n2 < SR * 4:
+                continue
+            chunk = np.interp(np.linspace(0, len(base) - 1, n2), np.arange(len(base)), base).astype("float32")
+            try:
+                r = await ask(chunk[:SEG * SR])
+            except Exception as e:
+                if time.time() > t_end:
+                    return None
+                last_err = e
+                continue
+            if r.get("track"):
+                r["track"]["_speed"] = f
                 return r["track"]
         return None
 
@@ -134,7 +171,11 @@ def recognize(audio, cfg, progress=None):
     finally:
         loop.close()
     if track:
-        return _parse(track)
+        song = _parse(track)
+        sp = track.get("_speed")
+        if sp:
+            song["note"] = "نسخهٔ " + ("تند‌شده (Speed up)" if sp > 1 else "کُندشده (Slowed)") + " این آهنگ بود"
+        return song
     if last_err is not None:
         raise RuntimeError("اتصال به سرویس شناسایی برقرار نشد؛ اینترنت یا فیلترشکن را چک کن")
     return None
@@ -161,6 +202,38 @@ def record_mic(seconds=12, mic_name=""):
     rec.start(mic_name)
     time.sleep(seconds)
     return rec.stop()
+
+
+def link_info(url, cfg):
+    """Metadata of a video/reel link (YouTube, Instagram, TikTok, SoundCloud...). The song is often named here."""
+    import json
+    import ytdl
+    if not ytdl.tools_ready():
+        return {}
+    for cookie in ytdl.cookie_attempts(cfg):
+        p = subprocess.run(ytdl._base_args(cfg, cookie) + ["-J", url], capture_output=True, env=ytdl._env(),
+                           creationflags=ytdl.NO_WINDOW, timeout=120)
+        if p.returncode == 0:
+            try:
+                return json.loads(p.stdout.decode("utf-8", "replace"))
+            except Exception:
+                return {}
+        if not ytdl._retryable(p.stderr.decode("utf-8", "replace")):
+            break
+    return {}
+
+
+def song_from_info(info):
+    """A song dict when the platform names the music (TikTok sound, YouTube 'Music in this video', ...)."""
+    track = (info.get("track") or "").strip()
+    artist = (info.get("artist") or ", ".join(info.get("artists") or []) or "").strip()
+    if not track or track.lower().startswith("original sound") or "صدای اصلی" in track:
+        return None
+    q = f"{artist} - {track}".strip(" -")
+    return {"title": track, "artist": artist or info.get("uploader", ""), "cover": info.get("thumbnail", ""),
+            "album": info.get("album", ""), "year": str(info.get("release_year") or ""), "genre": "",
+            "shazam": "", "query": q, "note": "اسم آهنگ از خود " + (info.get("extractor_key") or "لینک") + " خوانده شد",
+            "links": {"youtube": "https://www.youtube.com/results?search_query=" + urllib.parse.quote(q)}}
 
 
 def audio_from_link(url, cfg):
@@ -292,6 +365,28 @@ def search_musicfa(query):
     return out
 
 
+def search_soundcloud(query, cfg, n=5):
+    """SoundCloud: where many remixes, covers and AI-made songs live."""
+    import json
+    import ytdl
+    if not ytdl.tools_ready():
+        return []
+    p = subprocess.run(ytdl._base_args(cfg) + ["--flat-playlist", "-J", f"scsearch{n}:{query}"],
+                       capture_output=True, env=ytdl._env(), creationflags=ytdl.NO_WINDOW, timeout=90)
+    if p.returncode != 0:
+        return []
+    out = []
+    for e in (json.loads(p.stdout.decode("utf-8", "replace")).get("entries") or []):
+        page = e.get("webpage_url") or e.get("url")
+        if not page:
+            continue
+        thumbs = e.get("thumbnails") or []
+        out.append({"title": e.get("title") or "", "page": page, "cover": thumbs[-1]["url"] if thumbs else "",
+                    "source": "ساوندکلاد" + (f" · {e['uploader']}" if e.get("uploader") else ""),
+                    "text": (e.get("description") or "") + " " + (e.get("uploader") or ""), "kind": "soundcloud"})
+    return out
+
+
 def search_youtube(query, cfg, n=5):
     import json
     import ytdl
@@ -358,6 +453,13 @@ def search_by_lyrics(text, cfg, progress=None):
     for rank, it in enumerate(yt):
         # YouTube searches descriptions, where uploaders paste the full lyrics: trust its order
         add([it], max(0.0, 3.0 - rank))
+    if progress:
+        progress("جست‌وجو در ساوندکلاد (ریمیکس‌ها و آهنگ‌های تازه)...")
+    try:
+        for rank, it in enumerate(search_soundcloud(qs[0], cfg)):
+            add([it], max(0.0, 1.5 - 0.5 * rank))
+    except Exception as e:
+        log(f"soundcloud search failed: {e!r}")
     if yt:
         try:   # look the YouTube hit up on the Persian site too (direct MP3)
             name = " ".join(_words(re.split(r"[|(\[#]", yt[0]["title"])[0], fold=False)[:6])
