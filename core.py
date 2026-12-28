@@ -12,7 +12,7 @@ import urllib.request
 
 APP_NAME = "SedaNevis"
 APP_TITLE = "تایپینو"
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 SAMPLE_RATE = 16000
 AUTHOR = "محمد قاسمی"
 TELEGRAM = "https://t.me/ccphort"
@@ -89,6 +89,7 @@ DEFAULTS = {
     "mt_model": "nllb-600m",
     "mt_direction": "auto",    # auto | en-fa | fa-en
     "mt_live": True,
+    "live_typing": "words",    # words | sentence | off  (Telegram models only)
     "yt_folder": "",           # "" = Videos folder
     "yt_hotkey": "ctrl+alt+d",
     "yt_quality": "1080",      # best | 2160 | 1440 | 1080 | 720 | 480 | 360 | audio
@@ -100,6 +101,11 @@ DEFAULTS = {
 
 # نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
 CHANGELOG = {
+    "1.7.0": [
+        "تایپ زنده با مدل تلگرام: همان‌طور که حرف می‌زنی، کلمه‌ها همان لحظه تایپ می‌شوند",
+        "اگر مدل کلمه‌ای را بعداً درست‌تر بشنود، خودش همان کلمه را اصلاح می‌کند",
+        "در تنظیمات ← «تایپ زنده» می‌توانی حالت «جمله به جمله» یا خاموش را انتخاب کنی",
+    ],
     "1.6.0": [
         "بخش تازهٔ «دانلودر یوتیوب»: لینک را کپی کن، Ctrl+Alt+D را بزن، کیفیت را انتخاب کن و تمام",
         "کیفیت از 4K تا 360p یا فقط صدا (MP3)؛ پوشهٔ ذخیره و کیفیت پیش‌فرض قابل تنظیم",
@@ -608,6 +614,11 @@ class TinyASR:
                 ("tinyasr_file_next", cp, [vp]),
                 ("tinyasr_file_free", None, [vp]),
                 ("tinyasr_free", None, [vp]),
+                ("tinyasr_session_new", vp, [vp, cp, vp, u32, C.c_int, cp, sz]),
+                ("tinyasr_session_push", cp, [vp, fp, sz]),
+                ("tinyasr_session_finish", cp, [vp]),
+                ("tinyasr_session_set_context", None, [vp, cp, cp, cp, C.c_float]),
+                ("tinyasr_session_free", None, [vp]),
                 ("tinylid_load", vp, [cp, sz]),
                 ("tinylid_free", None, [vp]),
                 ("tinylid_detect", C.c_int32, [vp, fp, sz, cp, cp, sz, fp])):
@@ -683,6 +694,164 @@ class TinyASR:
         return " ".join(out.split()), lang
 
 
+class TinyStream:
+    """Live recognition session: push() / finish() return a list of events
+    ({"type": "commit"|"partial"|"eou", ...}, see tinyasr.h)."""
+
+    def __init__(self, tiny, lang, beam=4, context=""):
+        self.t = tiny
+        err = tiny.C.create_string_buffer(512)
+        if lang not in tiny.langs:
+            lang = tiny.langs[0]
+        self.lang = lang
+        self.s = tiny.L.tinyasr_session_new(tiny.m, lang.encode(), None, beam, 0, err, 512)
+        if not self.s:
+            raise RuntimeError("tinyasr: " + err.value.decode("utf-8", "replace"))
+        if context:
+            tiny.L.tinyasr_session_set_context(self.s, None, context.encode("utf-8"), None, 0.0)
+
+    @staticmethod
+    def _ev(r):
+        return json.loads(r.decode("utf-8")) if r else []
+
+    def push(self, audio):
+        import numpy as np
+        a = np.ascontiguousarray(audio, dtype=np.float32)
+        return self._ev(self.t.L.tinyasr_session_push(self.s, self.t._ptr(a), len(a)))
+
+    def finish(self):
+        return self._ev(self.t.L.tinyasr_session_finish(self.s))
+
+    def close(self):
+        if self.s:
+            self.t.L.tinyasr_session_free(self.s)
+            self.s = None
+
+
+def join_words(words):
+    out = ""
+    for w in words:
+        t = w.get("text", "")
+        if not t.strip():
+            continue
+        out += t if (w.get("join") or not out) else " " + t
+    return out
+
+
+class LiveTyper:
+    """Types recognized words at the cursor while the user is still talking.
+    Only its own text is ever corrected (backspaced), never anything that was there before."""
+
+    def __init__(self, cfg, words_mode=True):
+        self.cfg = cfg
+        self.words_mode = words_mode
+        self.typed = ""          # text typed for the open sentence
+        self.sentences = []      # finished sentences (for history)
+        self.lock = threading.Lock()
+
+    def _fmt(self, text):
+        t = clean_text(text, self.cfg.get("persian_punct", True))
+        return postprocess(t, self.cfg)
+
+    def _write(self, text):
+        import keyboard
+        parts = text.split("\n")
+        for i, part in enumerate(parts):
+            if i:
+                keyboard.send("shift+enter")
+            if part:
+                keyboard.write(part, delay=0, restore_state_after=False, exact=True)
+
+    def _back(self, n):
+        import keyboard
+        for _ in range(n):
+            keyboard.send("backspace")
+
+    def _apply(self, target):
+        p = 0
+        n = min(len(self.typed), len(target))
+        while p < n and self.typed[p] == target[p]:
+            p += 1
+        back = len(self.typed) - p
+        if back and os.environ.get("TYPINO_DEBUG_LIVE"):
+            log(f"live fix -{back}: {self.typed[p:]!r} -> {target[p:]!r}")
+        if back:
+            self._back(back)
+        if target[p:]:
+            self._write(target[p:])
+        self.typed = target
+
+    _PUNCT = set(".،,؟?!؛;: ")
+
+    def _match(self, target):
+        """Index in self.typed where `target` ends, ignoring punctuation; None if typed doesn't start with it."""
+        norm_t = "".join(c for c in target if c not in self._PUNCT)
+        acc = ""
+        for i, c in enumerate(self.typed):
+            if c not in self._PUNCT:
+                acc += c
+            if acc == norm_t:
+                j = i + 1
+                while j < len(self.typed) and self.typed[j] in self._PUNCT:
+                    j += 1
+                return j
+            if not norm_t.startswith(acc):
+                return None
+        return len(self.typed) if acc == norm_t else None
+
+    def handle(self, events):
+        with self.lock:
+            for e in events:
+                if e.get("type") == "commit":
+                    text = self._fmt(join_words(e.get("words") or []))
+                    if not text:
+                        continue
+                    target = text + " "
+                    cut = self._match(target)
+                    if cut is not None:
+                        # already on screen (maybe with a different comma or dot): keep it, no flicker
+                        self.sentences.append(self.typed[:cut].strip())
+                        self.typed = self.typed[cut:].lstrip(" ")
+                    else:
+                        self._apply(target)
+                        self.sentences.append(text)
+                        self.typed = ""
+                elif e.get("type") == "partial" and self.words_mode:
+                    words = (e.get("open") or []) + (e.get("tail") or [])
+                    if len(words) < 2:
+                        continue
+                    target = self._fmt(join_words(words[:-1]))
+                    if not target:
+                        continue
+                    target += " "
+                    nt = "".join(c for c in target if c not in self._PUNCT)
+                    ny = "".join(c for c in self.typed if c not in self._PUNCT)
+                    if ny.startswith(nt):
+                        continue            # nothing new (only a comma/dot changed)
+                    if nt.startswith(ny):
+                        # same words plus new ones: append only the new part
+                        acc, k = "", 0
+                        while k < len(target) and acc != ny:
+                            if target[k] not in self._PUNCT:
+                                acc += target[k]
+                            k += 1
+                        while k < len(target) and target[k] in self._PUNCT and target[k] != " ":
+                            k += 1
+                        extra = target[k:]
+                        if extra and self.typed and not self.typed.endswith(" ") and not extra.startswith(" "):
+                            extra = " " + extra
+                        if (not self.typed or self.typed.endswith(" ")) and extra.startswith(" "):
+                            extra = extra.lstrip(" ")
+                        if extra:
+                            self._write(extra)
+                            self.typed += extra
+                        continue
+                    self._apply(target)
+
+    def text(self):
+        return " ".join(self.sentences).strip()
+
+
 class Transcriber:
     def __init__(self):
         self.model = None
@@ -708,6 +877,13 @@ class Transcriber:
                                           cpu_threads=threads, num_workers=1)
             self.name = name
         log(f"model loaded: {name} threads={threads}")
+
+    def stream(self, beam_size=4, prompt=None, language="fa"):
+        """A live session (TinyASR models only), or None."""
+        if not self.tiny:
+            return None
+        ctx = (prompt or "")[len(INITIAL_PROMPT):].strip(" .") if (prompt or "").startswith(INITIAL_PROMPT) else ""
+        return TinyStream(self.tiny, language, max(1, min(beam_size, 8)), ctx)
 
     def transcribe(self, audio, beam_size=5, persian_punct=True, prompt=None, language="fa"):
         if self.tiny:
@@ -870,6 +1046,7 @@ class Recorder:
         import sounddevice as sd
         import numpy as np
         self.frames = []
+        self.taken = 0
         self.recording = True
         dev = _device_index(mic_name)
 
@@ -888,6 +1065,20 @@ class Recorder:
             self.stream = sd.InputStream(samplerate=self.rate, channels=1, dtype="float32",
                                          callback=cb, device=dev)
         self.stream.start()
+
+    def take_new(self):
+        """Audio recorded since the last call, at 16 kHz (for live recognition)."""
+        import numpy as np
+        n = len(self.frames)
+        if n <= self.taken:
+            return np.zeros(0, dtype="float32")
+        audio = np.concatenate(self.frames[self.taken:n])[:, 0]
+        self.taken = n
+        if self.rate != SAMPLE_RATE:
+            m = int(len(audio) * SAMPLE_RATE / self.rate)
+            audio = np.interp(np.linspace(0, len(audio) - 1, m),
+                              np.arange(len(audio)), audio).astype("float32")
+        return audio
 
     def stop(self):
         import numpy as np

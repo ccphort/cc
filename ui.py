@@ -41,6 +41,7 @@ STATE_COLOR = {
 }
 MODE_TEXT = {"hold": "نگه دار و حرف بزن", "toggle": "یک بار بزن شروع، دوباره بزن تمام"}
 QUALITY_TEXT = {"fast": "سریع", "balanced": "متعادل", "accurate": "دقیق (پیشنهادی)"}
+LIVE_TEXT = {"words": "کلمه به کلمه (پیشنهادی)", "sentence": "جمله به جمله", "off": "خاموش (بعد از رها کردن)"}
 THEME_TEXT = {"auto": "مثل ویندوز", "light": "روشن", "dark": "تیره"}
 
 
@@ -434,15 +435,80 @@ class Engine(QObject):
             self.rec.start(self.cfg.get("mic", ""))
             if self.cfg.get("play_sounds", True):
                 core.beep("start")
+            self.live = None
+            mode = self.cfg.get("live_typing", "words")
+            if paste and mode != "off" and self.tr.tiny and not self.voice_cb:
+                self.start_live(mode == "words")
             self.set_state("recording")
         except Exception:
             log(traceback.format_exc())
             self.call(lambda: self.notify.emit("میکروفون پیدا نشد یا در دسترس نیست", "error", 4000))
 
+    # ---------- live typing (Telegram TinyASR streaming)
+    def start_live(self, words_mode):
+        try:
+            sess = self.tr.stream(core.QUALITY_BEAM.get(self.cfg.get("quality"), 4), core.prompt_for(self.cfg))
+        except Exception:
+            log(traceback.format_exc())
+            return
+        live = {"sess": sess, "typer": core.LiveTyper(self.cfg, words_mode), "stop": threading.Event(),
+                "t0": time.time(), "samples": 0}
+        self.live = live
+
+        def loop():
+            try:
+                while not live["stop"].is_set():
+                    time.sleep(0.12)
+                    a = self.rec.take_new()
+                    if len(a):
+                        live["samples"] += len(a)
+                        with self.tr.lock:
+                            ev = sess.push(a)
+                        live["typer"].handle(ev)
+                a = self.rec.take_new()
+                if len(a):
+                    live["samples"] += len(a)
+                    with self.tr.lock:
+                        live["typer"].handle(sess.push(a))
+                with self.tr.lock:
+                    live["typer"].handle(sess.finish())
+            except Exception:
+                log(traceback.format_exc())
+            finally:
+                sess.close()
+                live["done"] = True
+                self.finish_live(live)
+
+        live["thread"] = threading.Thread(target=loop, daemon=True)
+        live["thread"].start()
+
+    def finish_live(self, live):
+        text = live["typer"].text()
+        secs_audio = live["samples"] / core.SAMPLE_RATE
+        log(f"live: {secs_audio:.1f}s audio: {text}")
+        if text:
+            self.stats.add(len(text.split()), secs_audio)
+            item = {"text": text, "time": time.strftime("%Y-%m-%d %H:%M"),
+                    "audio": round(secs_audio, 1), "proc": 0.0}
+            if self.cfg.get("keep_history", True):
+                item = self.history.add(text, secs_audio, 0.0)
+            self.call(lambda: self.transcribed.emit(item, True))
+        elif secs_audio > 0.6:
+            self.call(lambda: self.notify.emit("چیزی نشنیدم", "warning", 1800))
+        self.set_state("ready")
+
     def stop_rec(self):
         if self.state != "recording":
             return
         if self.voice_cb:
+            return
+        if getattr(self, "live", None):
+            live, self.live = self.live, None
+            self.rec.stop()
+            if self.cfg.get("play_sounds", True):
+                core.beep("stop")
+            self.set_state("busy")
+            live["stop"].set()
             return
         audio = self.rec.stop()
         if self.cfg.get("play_sounds", True):
@@ -901,6 +967,10 @@ def build_settings(win):
     card(g, "high_voltage", "سرعت یا دقت", "«دقیق» بهترین نتیجه را می‌دهد؛ «سریع» زودتر می‌نویسد",
          combo(QUALITY_TEXT, cfg.get("quality", "accurate"),
                lambda q: (cfg.__setitem__("quality", q), eng.save())))
+    card(g, "rocket", "تایپ زنده (مدل تلگرام)",
+         "همان‌طور که حرف می‌زنی، همان لحظه تایپ می‌کند",
+         combo(LIVE_TEXT, cfg.get("live_typing", "words"),
+               lambda q: (cfg.__setitem__("live_typing", q), eng.save()), 260))
     card(g, "memo", "فاصله بعد از هر جمله", "جمله‌های پشت سر هم به هم نمی‌چسبند", switch(None, "add_space"))
     card(g, "writing_hand", "علامت‌های فارسی", "تبدیل , ? ; به ، ؟ ؛ و ي/ك عربی به ی/ک فارسی", switch(None, "persian_punct"))
     card(g, "card_index_dividers", "نگه داشتن تاریخچه", "متن‌ها فقط روی همین کامپیوتر ذخیره می‌شوند", switch(None, "keep_history"))
