@@ -60,7 +60,7 @@ def _windows(n):
     seg = SEG * SR
     if n <= seg * 1.6:
         return [0]
-    starts = [int(n * f) for f in (0.3, 0.5, 0.1, 0.7, 0.0, 0.85, 0.2, 0.4, 0.6, 0.95)]
+    starts = [int(n * f) for f in (0.3, 0.55, 0.1, 0.8)]
     out = []
     for s in starts:
         s = max(0, min(s, n - seg))
@@ -102,9 +102,105 @@ def _parse(track):
     }
 
 
+SHAZAM_URL = ("https://amp.shazam.com/discovery/v5/en-US/US/iphone/-/tag/{u1}/{u2}?sync=true&webv3=true"
+              "&sampling=true&connected=&shazamapiversion=v3&sharehub=true&hubv5minorversion=v5.1&hidelb=true&video=v3")
+SHAZAM_HEADERS = {"X-Shazam-Platform": "IPHONE", "X-Shazam-AppVersion": "14.1.0", "Accept": "*/*",
+                  "Accept-Language": "en-US", "Content-Type": "application/json",
+                  "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 5.0.2; VS980 4G Build/LRX22G)"}
+_TRANSPORT = {"ok": None}      # the way of connecting that worked last
+
+
+def _transports(cfg):
+    """Ways to reach Shazam, best guess first: Windows/app proxy, direct, then curl (handles socks proxies)."""
+    out = []
+    p = (cfg.get("yt_proxy") or "").strip()
+    sysp = {}
+    try:
+        sysp = urllib.request.getproxies()
+    except Exception:
+        pass
+    if p.startswith("http"):
+        out.append(("urllib", {"http": p, "https": p}))
+    if sysp.get("https") or sysp.get("http"):
+        out.append(("urllib", sysp))
+    out.append(("urllib", {}))
+    for cp in [p] + [v for v in (sysp.get("socks"), sysp.get("https"), sysp.get("http")) if v]:
+        if cp:
+            if "://" not in cp:
+                cp = ("socks5h://" if cp == sysp.get("socks") else "http://") + cp
+            out.append(("curl", cp.replace("socks5://", "socks5h://")))
+    out.append(("curl", ""))
+    seen, uniq = set(), []
+    for t in out:
+        k = repr(t)
+        if k not in seen:
+            seen.add(k)
+            uniq.append(t)
+    if _TRANSPORT["ok"] in uniq:
+        uniq.remove(_TRANSPORT["ok"])
+        uniq.insert(0, _TRANSPORT["ok"])
+    return uniq
+
+
+class RateLimited(Exception):
+    pass
+
+
+def _post_one(kind, arg, url, body):
+    import json
+    import urllib.error
+    if kind == "urllib":
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(arg))
+        req = urllib.request.Request(url, data=body, headers=SHAZAM_HEADERS, method="POST")
+        try:
+            with opener.open(req, timeout=25) as r:
+                return json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                raise RateLimited()
+            raise
+    cmd = ["curl", "-sS", "--max-time", "25", "-w", "\n%{http_code}", "-X", "POST", url, "--data-binary", "@-"]
+    for k, v in SHAZAM_HEADERS.items():
+        cmd += ["-H", f"{k}: {v}"]
+    if arg:
+        cmd += ["--proxy", arg]
+    p = subprocess.run(cmd, input=body, capture_output=True, timeout=40,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if p.returncode != 0:
+        raise OSError(p.stderr.decode("utf-8", "replace").strip()[:200] or f"curl exit {p.returncode}")
+    out, _, code = p.stdout.decode("utf-8", "replace").rpartition("\n")
+    if code.strip() == "429":
+        raise RateLimited()
+    if not code.strip().startswith("2"):
+        raise OSError(f"HTTP {code.strip()}")
+    return json.loads(out)
+
+
+def shazam_post(payload, cfg):
+    """Send one signature to Shazam, trying each way of connecting until one answers."""
+    import json
+    import uuid
+    url = SHAZAM_URL.format(u1=str(uuid.uuid4()).upper(), u2=str(uuid.uuid4()).upper())
+    body = json.dumps(payload).encode()
+    errors = []
+    for t in _transports(cfg):
+        try:
+            r = _post_one(t[0], t[1], url, body)
+            if _TRANSPORT["ok"] != t:
+                log(f"shazam transport ok: {t[0]} {t[1] if t[0] == 'curl' else list(t[1].values())[:1]}")
+            _TRANSPORT["ok"] = t
+            return r
+        except RateLimited:
+            _TRANSPORT["ok"] = t          # the connection works; Shazam only asks us to slow down
+            raise
+        except Exception as e:
+            errors.append(f"{t[0]}:{e!r}"[:160])
+    log("shazam: all transports failed: " + " | ".join(errors))
+    raise ConnectionError(errors[-1] if errors else "no transport")
+
+
 def recognize(audio, cfg, progress=None):
     """Returns a song dict, or None when nothing matched. Raises on network errors."""
-    from shazamio import Shazam
     n = len(audio)
     if n < SR * 3:
         raise ValueError("صدا خیلی کوتاه است؛ دست‌کم ۵ ثانیه لازم است")
@@ -114,20 +210,26 @@ def recognize(audio, cfg, progress=None):
 
     async def run():
         nonlocal last_err
-        try:
-            from shazamio.client import HTTPClient
-            from aiohttp_retry import ExponentialRetry
-            client = HTTPClient(retry_options=ExponentialRetry(attempts=2, start_timeout=0.5, max_timeout=2))
-            shazam = Shazam(language="en-US", endpoint_country="US", http_client=client)
-        except Exception:
-            shazam = Shazam(language="en-US", endpoint_country="US")
-        t_end = time.time() + 60          # never keep the user waiting more than a minute
+        from shazamio_core import Recognizer
+        rec = Recognizer(segment_duration_seconds=SEG)
+        t_end = time.time() + 75          # never keep the user waiting much more than a minute
 
         async def ask(chunk):
             if time.time() > t_end:
                 raise TimeoutError("time budget")
-            await asyncio.sleep(0.25)       # be gentle: rapid-fire requests get rate-limited
-            return await asyncio.wait_for(shazam.recognize(_wav_bytes(chunk), proxy=proxy), 15)
+            sig = await rec.recognize_bytes(value=_wav_bytes(chunk), options=None)
+            payload = {"timezone": sig.timezone, "signature": {"uri": sig.signature.uri,
+                                                               "samplems": sig.signature.samples},
+                       "timestamp": sig.timestamp, "context": {}, "geolocation": {}}
+            await asyncio.sleep(0.8)        # be gentle: rapid-fire requests get rate-limited (HTTP 429)
+            for wait in (4, 10, None):
+                try:
+                    return await asyncio.get_running_loop().run_in_executor(None, shazam_post, payload, cfg)
+                except RateLimited:
+                    if wait is None or time.time() + wait > t_end:
+                        raise
+                    log(f"shazam rate-limited, waiting {wait}s")
+                    await asyncio.sleep(wait)
         for i, s in enumerate(wins):
             if progress:
                 progress(i + 1, len(wins))
@@ -139,13 +241,15 @@ def recognize(audio, cfg, progress=None):
                     return None
                 last_err = e
                 log(f"shazam try {i}: {e!r}")
+                if isinstance(e, (RateLimited, ConnectionError)):
+                    return None       # no point hammering it
                 continue
             if r.get("track"):
                 return r["track"]
         # Instagram/TikTok edits are often sped up or slowed down: undo the speed change and try again
         import numpy as np
         base = audio[wins[0]:wins[0] + SEG * SR] if len(wins) > 1 else audio[:SEG * 2 * SR]
-        variants = (1.2, 1.1, 1.25, 1.3, 0.9, 0.85, 0.8)       # playback speed of the clip
+        variants = (1.2, 1.25, 1.1, 0.85)       # playback speed of the clip (sped up / slowed edits)
         for k, f in enumerate(variants):
             if progress:
                 progress(len(wins) + k + 1, len(wins) + len(variants))
@@ -159,6 +263,8 @@ def recognize(audio, cfg, progress=None):
                 if time.time() > t_end:
                     return None
                 last_err = e
+                if isinstance(e, (RateLimited, ConnectionError)):
+                    return None
                 continue
             if r.get("track"):
                 r["track"]["_speed"] = f
@@ -176,8 +282,11 @@ def recognize(audio, cfg, progress=None):
         if sp:
             song["note"] = "نسخهٔ " + ("تند‌شده (Speed up)" if sp > 1 else "کُندشده (Slowed)") + " این آهنگ بود"
         return song
+    if isinstance(last_err, RateLimited):
+        raise RuntimeError("شزم چند دقیقه‌ای درخواست‌ها را محدود کرده (تعداد زیاد در زمان کم)؛ کمی بعد دوباره امتحان کن.")
     if last_err is not None:
-        raise RuntimeError("اتصال به سرویس شناسایی برقرار نشد؛ اینترنت یا فیلترشکن را چک کن")
+        raise RuntimeError("اتصال به سرویس شناسایی (Shazam) برقرار نشد؛ اگر فیلترشکن روشن است، حالت آن را "
+                           "روی «پروکسی سیستم» یا «تونل/TUN» بگذار، یا آدرس پروکسی را در تنظیمات دانلودر بنویس.")
     return None
 
 

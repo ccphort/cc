@@ -424,8 +424,8 @@ def build_songfinder(win):
         eng.call(lambda: status.setText("دارم شعر آهنگ را می‌نویسم..."))
         heard = songid.transcribe_lyrics(audio, eng.tr)
         log(f"lyrics heard: {heard}")
-        if len(songid._words(heard)) < 3:
-            return heard, []
+        if len(songid._words(heard)) < 3 or heard.strip(" .") in ("موسیقی", "موزیک", "زیرنویس", "ادامه دارد"):
+            return "", []
         hits = songid.search_by_lyrics(heard, cfg, lambda m: eng.call(lambda: status.setText(m)))
         return heard, hits
 
@@ -482,7 +482,8 @@ def build_songfinder(win):
                     eng.call(lambda: status.setText("جست‌وجو با عنوان ویدیو..."))
                     hits = songid.search_by_lyrics(hint, cfg)
                 intro_text = ("شزم این آهنگ را نشناخت؛ از روی شعرش این‌ها پیدا شد:" if hits else
-                              "شزم این آهنگ را نشناخت و از روی شعرش هم چیزی پیدا نشد.")
+                              "شزم این آهنگ را نشناخت و از روی شعرش هم چیزی پیدا نشد." if heard else
+                              "شزم این آهنگ را نشناخت و این تکه آوازی نداشت که از روی شعرش بگردم.")
                 if net_err is not None and not hits:
                     intro_text = str(net_err)
                 eng.call(lambda: (set_busy(False, ""), show_hits(hits, heard, intro_text)))
