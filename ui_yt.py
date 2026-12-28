@@ -99,9 +99,9 @@ class YtManager:
             self.add(url, self.cfg.get("yt_quality", "1080"), None)
 
     # ---------- jobs
-    def add(self, url, quality, info):
+    def add(self, url, quality, info, folder=None):
         job = {"url": url, "quality": quality, "title": (info or {}).get("title") or url,
-               "state": "queued", "dl": None, "path": "", "info": info, "folder": self.folder()}
+               "state": "queued", "dl": None, "path": "", "info": info, "folder": folder or self.folder()}
         job["card"] = JobCard(self, job)
         self.jobs.append(job)
         self.win.yt_list.insertWidget(0, job["card"])

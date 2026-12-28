@@ -62,6 +62,9 @@ jobs:
             --collect-all sentencepiece `
             --collect-all onnxruntime `
             --collect-all av `
+            --collect-all shazamio `
+            --collect-all shazamio_core `
+            --collect-all soundcard `
             --collect-all qfluentwidgets `
             --collect-all qframelesswindow `
             --hidden-import win32api --hidden-import win32gui --hidden-import win32con `
@@ -109,6 +112,16 @@ jobs:
           Get-Content -Encoding UTF8 dist\SedaNevis\selftest-tg.txt
           if ($p.ExitCode -ne 0) { Get-Content "$env:APPDATA\SedaNevis\log.txt" -ErrorAction SilentlyContinue; exit 1 }
           Remove-Item dist\SedaNevis\selftest-tg.txt
+
+      - name: Song finder self-test (Shazam)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Monkeys%20Spinning%20Monkeys.mp3" -OutFile song.mp3
+          $p = Start-Process -FilePath "dist\SedaNevis\Typino.exe" -ArgumentList "--song-selftest","$PWD\song.mp3" -Wait -PassThru
+          Get-Content -Encoding UTF8 dist\SedaNevis\selftest-song.txt
+          Remove-Item dist\SedaNevis\selftest-song.txt
+          if ($p.ExitCode -ne 0) { exit 1 }
 
       - uses: actions/upload-artifact@v4
         with:

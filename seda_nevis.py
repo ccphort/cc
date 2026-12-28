@@ -110,7 +110,27 @@ def tg_selftest():
         return 1
 
 
+def song_selftest():
+    """Recognize a known song file with Shazam (CI check)."""
+    out = os.path.join(core.base_dir(), "selftest-song.txt")
+    try:
+        import songid
+        path = sys.argv[sys.argv.index("--song-selftest") + 1]
+        t0 = time.time()
+        r = songid.recognize(songid.load_file(path), core.load_config())
+        assert r, "no match"
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(f"OK {r['title']} — {r['artist']} ({time.time()-t0:.1f}s)\n{r['links']}\n")
+        return 0
+    except Exception:
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("FAIL\n" + traceback.format_exc())
+        return 1
+
+
 def main():
+    if "--song-selftest" in sys.argv:
+        sys.exit(song_selftest())
     if "--tg-selftest" in sys.argv:
         sys.exit(tg_selftest())
     if "--mt-selftest" in sys.argv:

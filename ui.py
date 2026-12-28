@@ -1905,9 +1905,12 @@ class MainWindow(FluentWindow):
         self.update_page = build_update(self)
         import ui_yt
         self.yt_page = ui_yt.build_downloader(self)
+        import ui_song
+        self.song_page = ui_song.build_songfinder(self)
         self.addSubInterface(self.home, emo("house"), "خانه")
         self.addSubInterface(self.translate_page, emo("globe_with_meridians"), "مترجم")
         self.addSubInterface(self.yt_page, emo("clapper_board"), "دانلودر یوتیوب")
+        self.addSubInterface(self.song_page, emo("headphone"), "آهنگ‌یاب")
         self.addSubInterface(self.stats_page, emo("bar_chart"), "آمار")
         self.addSubInterface(self.dict_page, emo("books"), "واژه‌نامه")
         self.addSubInterface(self.models, emo("robot"), "مدل‌ها")
@@ -2144,7 +2147,12 @@ def run(tray_mode=False, ui_selftest=None):
     if ui_selftest:
         win.show()
         def snap():
-            for page in (win.home, win.yt_page, win.translate_page, win.stats_page, win.dict_page, win.settings, win.models, win.about, win.update_page):
+            win.song_show({"title": "Monkeys Spinning Monkeys", "artist": "Kevin MacLeod",
+                           "album": "Monkeys Spinning Monkeys - Single", "year": "2019", "genre": "Soundtrack",
+                           "cover": "", "query": "Kevin MacLeod - Monkeys Spinning Monkeys",
+                           "links": {"youtube": "https://www.youtube.com", "spotify": "https://open.spotify.com",
+                                     "apple": "https://music.apple.com"}})
+            for page in (win.home, win.yt_page, win.song_page, win.translate_page, win.stats_page, win.dict_page, win.settings, win.models, win.about, win.update_page):
                 win.switchTo(page)
                 t = time.time()
                 while time.time() - t < 0.8:
