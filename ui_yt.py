@@ -20,8 +20,8 @@ from core import log
 from ui import page_shell, Emoji, emo, fmt_bytes, fa_digits, key_label
 
 MAX_PARALLEL = 2
-COOKIE_BROWSERS = {"": "خاموش", "firefox": "Firefox", "edge": "Edge", "chrome": "Chrome",
-                   "brave": "Brave", "opera": "Opera"}
+COOKIE_BROWSERS = {"auto": "خودکار (پیشنهادی)", "off": "خاموش", "firefox": "Firefox", "chrome": "Chrome",
+                   "edge": "Edge", "brave": "Brave", "opera": "Opera", "file": "فایل cookies.txt"}
 DEFAULT_Q = {"best": "بهترین کیفیت موجود", "2160": "4K (2160p)", "1440": "2K (1440p)",
              "1080": "1080p (Full HD)", "720": "720p (HD)", "480": "480p", "360": "360p",
              "audio": "فقط صدا (MP3)"}
@@ -686,19 +686,35 @@ def build_downloader(win):
     ask.checkedChanged.connect(set_ask)
     card("bullseye", "هر بار کیفیت را بپرس", "خاموش باشد، بی‌سؤال با کیفیت پیش‌فرض دانلود می‌کند", ask)
 
+    if cfg.get("yt_cookies_browser", "auto") in ("",) + ytdl.CHROMIUM and not cfg.get("yt_cookie_migrated"):
+        cfg["yt_cookies_browser"] = "auto"      # Chrome/Edge cookies can't be read (v1.6.0 default was off)
+        cfg["yt_cookie_migrated"] = True
+        eng.save()
     ck = ComboBox()
     ckeys = list(COOKIE_BROWSERS)
     ck.addItems([COOKIE_BROWSERS[k] for k in ckeys])
-    cc = cfg.get("yt_cookies_browser", "")
+    cc = cfg.get("yt_cookies_browser", "auto")
     ck.setCurrentIndex(ckeys.index(cc) if cc in ckeys else 0)
-    ck.setMinimumWidth(160)
+    ck.setMinimumWidth(190)
 
     def set_ck(i):
-        cfg["yt_cookies_browser"] = ckeys[i]
+        k = ckeys[i]
+        if k == "file":
+            f, _ = QFileDialog.getOpenFileName(win, "فایل cookies.txt", os.path.expanduser("~"),
+                                               "Cookies (*.txt);;All files (*)")
+            if not f:
+                ck.setCurrentIndex(ckeys.index(cfg.get("yt_cookies_browser", "auto"))
+                                   if cfg.get("yt_cookies_browser", "auto") in ckeys else 0)
+                return
+            cfg["yt_cookies_file"] = os.path.normpath(f)
+        cfg["yt_cookies_browser"] = k
         eng.save()
+        if k in ytdl.CHROMIUM:
+            win.toast("Chrome و Edge کوکی‌ها را قفل و رمزگذاری می‌کنند و معمولاً خوانده نمی‌شوند؛ "
+                      "اگر نشد، خودش بدون کوکی یا با Firefox امتحان می‌کند.", "warning", 7000)
     ck.currentIndexChanged.connect(set_ck)
-    card("cookie", "کوکی مرورگر", "فقط اگر یوتیوب گفت «ثابت کن ربات نیستی». Firefox بهتر جواب می‌دهد؛ "
-         "Chrome و Edge باید بسته باشند", ck)
+    card("cookie", "کوکی مرورگر", "فقط برای خطای «ثابت کن ربات نیستی». «خودکار» اول بدون کوکی و بعد با Firefox "
+         "امتحان می‌کند؛ مرورگری که با آن یوتیوب می‌بینی مهم نیست", ck)
 
     px = LineEdit()
     px.setPlaceholderText("خالی = تنظیم ویندوز")

@@ -196,14 +196,50 @@ class ToolsInstaller:
 
 
 # ---------------------------------------------------------------- yt-dlp runner
-def _base_args(cfg):
+COOKIE_OK = "unset"      # the cookie source that worked last (this session)
+CHROMIUM = ("chrome", "edge", "brave", "opera", "vivaldi", "chromium")
+
+
+def firefox_installed():
+    root = os.environ.get("APPDATA") or ""
+    return os.path.isdir(os.path.join(root, "Mozilla", "Firefox", "Profiles"))
+
+
+def cookie_attempts(cfg):
+    """Cookie sources to try in order: None (no cookies), ("browser", name) or ("file", path).
+    Chrome/Edge lock and encrypt their cookies (app-bound encryption, Chrome 127+), so yt-dlp often
+    can't read them; we fall back to no cookies and then Firefox instead of failing."""
+    mode = cfg.get("yt_cookies_browser", "auto") or "off"
+    ff = [("browser", "firefox")] if firefox_installed() else []
+    if mode == "off":
+        return [None]
+    if mode == "auto":
+        return [None] + ff
+    if mode == "file":
+        f = cfg.get("yt_cookies_file", "")
+        return ([("file", f)] if f and os.path.isfile(f) else []) + [None] + ff
+    first = [("browser", mode)]
+    return first + [None] + ([] if mode == "firefox" else ff)
+
+
+def _base_args(cfg, cookie=None):
     a = [ytdlp_path(), "--no-playlist", "--no-warnings", "--encoding", "utf-8",
          "--ffmpeg-location", ffmpeg_dir(), "--js-runtimes", "deno:" + deno_path()]
     if cfg.get("yt_proxy"):
         a += ["--proxy", cfg["yt_proxy"]]
-    if cfg.get("yt_cookies_browser"):
-        a += ["--cookies-from-browser", cfg["yt_cookies_browser"]]
+    if cookie and cookie[0] == "browser":
+        a += ["--cookies-from-browser", cookie[1]]
+    elif cookie and cookie[0] == "file":
+        a += ["--cookies", cookie[1]]
     return a
+
+
+def _retryable(text):
+    """True when another cookie source might help (cookie read failed, or YouTube wants a sign-in)."""
+    low = (text or "").lower()
+    return any(k in low for k in ("cookie", "decrypt", "sign in to confirm", "not a bot", "app-bound",
+                                  "permission denied", "could not find", "login required", "confirm your age",
+                                  "age-restricted", "inappropriate for some users"))
 
 
 def _env():
@@ -217,6 +253,9 @@ def _clean_err(text):
     lines = [l for l in (text or "").splitlines() if "ERROR" in l] or (text or "").strip().splitlines()[-3:]
     msg = " ".join(lines)[-400:]
     low = msg.lower()
+    if "cookie" in low or "decrypt" in low:
+        return ("کوکی‌های مرورگر خوانده نشد (Chrome و Edge اجازه نمی‌دهند). در تنظیمات دانلودر، "
+                "«کوکی مرورگر» را روی «خودکار» یا Firefox بگذار.")
     if "sign in to confirm" in low or "not a bot" in low:
         return "یوتیوب گفت «ثابت کن ربات نیستی». فیلترشکن را عوض کن یا در تنظیمات دانلودر، کوکی مرورگر را روشن کن."
     if "private video" in low:
@@ -230,10 +269,20 @@ def _clean_err(text):
 
 def probe(url, cfg):
     """Video info: dict(title, duration, uploader, thumbnail, qualities=[(key, label, approx_bytes)])."""
-    p = subprocess.run(_base_args(cfg) + ["-J", url], capture_output=True, env=_env(),
-                       creationflags=NO_WINDOW, timeout=120)
-    if p.returncode != 0:
-        raise RuntimeError(_clean_err(p.stderr.decode("utf-8", "replace")))
+    attempts = cookie_attempts(cfg)
+    first_err = ""
+    for i, cookie in enumerate(attempts):
+        p = subprocess.run(_base_args(cfg, cookie) + ["-J", url], capture_output=True, env=_env(),
+                           creationflags=NO_WINDOW, timeout=120)
+        if p.returncode == 0:
+            break
+        err = p.stderr.decode("utf-8", "replace")
+        log(f"probe failed with cookies={cookie}: {err[-300:]}")
+        first_err = first_err if (first_err and "cookie" not in first_err.lower()) else err
+        if i == len(attempts) - 1 or not _retryable(err):
+            raise RuntimeError(_clean_err(err if "cookie" not in err.lower() else first_err))
+    global COOKIE_OK
+    COOKIE_OK = cookie
     info = json.loads(p.stdout.decode("utf-8", "replace"))
     fmts = info.get("formats") or []
     audio_best = max([f.get("filesize") or f.get("filesize_approx") or 0 for f in fmts
@@ -280,8 +329,8 @@ class Download:
         self.cancelled = False
         self.path = ""
 
-    def args(self):
-        a = _base_args(self.cfg) + ["--newline", "--progress", "--no-mtime", "--windows-filenames",
+    def args(self, cookie=None):
+        a = _base_args(self.cfg, cookie) + ["--newline", "--progress", "--no-mtime", "--windows-filenames",
                                     "--progress-template",
                                     "download:[P]%(progress._percent_str)s|%(progress._speed_str)s|"
                                     "%(progress._eta_str)s|%(info.format_id)s",
@@ -315,11 +364,34 @@ class Download:
 
     def _run(self):
         os.makedirs(self.folder, exist_ok=True)
+        attempts = cookie_attempts(self.cfg)
+        known = COOKIE_OK
+        if known != "unset" and known in attempts:     # the source that worked while probing goes first
+            attempts.remove(known)
+            attempts.insert(0, known)
+        err = ""
+        for i, cookie in enumerate(attempts):
+            rc, tail = self._attempt(cookie)
+            if self.cancelled:
+                self.on_done(False, "cancelled")
+                return
+            if rc == 0:
+                self.on_done(True, self.path)
+                return
+            text = "\n".join(tail)
+            log(f"yt-dlp failed (cookies={cookie}):\n" + text)
+            if not err or "cookie" in err.lower():
+                err = text
+            if rc is None or i == len(attempts) - 1 or not _retryable(text):
+                break
+        self.on_done(False, _clean_err(err))
+
+    def _attempt(self, cookie):
         tail = []
         stage_n = 0
         last_fid = None
         try:
-            self.proc = subprocess.Popen(self.args(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            self.proc = subprocess.Popen(self.args(cookie), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                          env=_env(), creationflags=NO_WINDOW)
             for raw in self.proc.stdout:
                 line = raw.decode("utf-8", "replace").strip()
@@ -345,17 +417,10 @@ class Download:
                     self.on_progress(100.0, "", "", "ساختن MP3" if self.quality == "audio" else "آماده‌سازی فایل")
                     continue
                 tail = (tail + [line])[-15:]
-            rc = self.proc.wait()
-            if self.cancelled:
-                self.on_done(False, "cancelled")
-            elif rc == 0:
-                self.on_done(True, self.path)
-            else:
-                log("yt-dlp failed:\n" + "\n".join(tail))
-                self.on_done(False, _clean_err("\n".join(tail)))
+            return self.proc.wait(), tail
         except Exception as e:
             log(traceback.format_exc())
-            self.on_done(False, "cancelled" if self.cancelled else str(e))
+            return None, [str(e)]
 
 
 def update_ytdlp(done):

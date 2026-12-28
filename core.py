@@ -12,7 +12,7 @@ import urllib.request
 
 APP_NAME = "SedaNevis"
 APP_TITLE = "تایپینو"
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 SAMPLE_RATE = 16000
 AUTHOR = "محمد قاسمی"
 TELEGRAM = "https://t.me/ccphort"
@@ -94,13 +94,19 @@ DEFAULTS = {
     "yt_hotkey": "ctrl+alt+d",
     "yt_quality": "1080",      # best | 2160 | 1440 | 1080 | 720 | 480 | 360 | audio
     "yt_ask": True,
-    "yt_cookies_browser": "",
+    "yt_cookies_browser": "auto",  # auto | off | firefox | chrome | edge | brave | opera | file
+    "yt_cookies_file": "",
     "yt_proxy": "",
     "yt_recent": [],
 }
 
 # نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
 CHANGELOG = {
+    "1.7.1": [
+        "رفع خطای «Could not copy Chrome cookie database» در دانلودر یوتیوب",
+        "کوکی مرورگر حالا «خودکار» است: اول بدون کوکی، بعد با Firefox امتحان می‌کند؛ مرورگری که با آن یوتیوب می‌بینی فرقی نمی‌کند",
+        "گزینهٔ تازهٔ «فایل cookies.txt» برای وقتی که یوتیوب گیر می‌دهد",
+    ],
     "1.7.0": [
         "تایپ زنده با مدل تلگرام: همان‌طور که حرف می‌زنی، کلمه‌ها همان لحظه تایپ می‌شوند",
         "اگر مدل کلمه‌ای را بعداً درست‌تر بشنود، خودش همان کلمه را اصلاح می‌کند",
