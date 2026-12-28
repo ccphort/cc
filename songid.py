@@ -249,7 +249,7 @@ def recognize(audio, cfg, progress=None):
         # Instagram/TikTok edits are often sped up or slowed down: undo the speed change and try again
         import numpy as np
         base = audio[wins[0]:wins[0] + SEG * SR] if len(wins) > 1 else audio[:SEG * 2 * SR]
-        variants = (1.2, 1.25, 1.1, 0.85)       # playback speed of the clip (sped up / slowed edits)
+        variants = (0.8, 1.25, 0.75, 1.2, 0.85, 1.1)   # 'slowed + reverb' and sped-up edits are everywhere on reels
         for k, f in enumerate(variants):
             if progress:
                 progress(len(wins) + k + 1, len(wins) + len(variants))
@@ -391,42 +391,73 @@ def _get(url, timeout=20):
         return r.read().decode("utf-8", "replace"), r.geturl()
 
 
-def lyrics_model_name():
-    """Best installed model for sung words: the Telegram model (best on Persian songs in tests), else Whisper."""
+def lyrics_model_names():
+    """Models to try for sung words, in order: Telegram Persian (best on Persian songs), Telegram English+Persian,
+    then Whisper (any language, e.g. English songs)."""
     inst = core.installed_models()
-    for n in ("tg-fa", "tg-en-fa", "large-v3", "large-v3-turbo"):     # Telegram model hears sung Persian best
-        if n in inst:
-            return n
-    return inst[0] if inst else None
+    order = [n for n in ("tg-fa", "tg-en-fa", "large-v3", "large-v3-turbo") if n in inst]
+    order += [n for n in inst if n not in order and not core.is_tinyasr(n)]
+    return order
 
 
-def transcribe_lyrics(audio, engine_tr=None):
-    """The sung words of a clip (Persian). Uses its own model instance so dictation isn't disturbed."""
-    import numpy as np
-    name = lyrics_model_name()
-    if not name:
-        raise RuntimeError("برای جست‌وجو با شعر آهنگ، یک مدل گفتار (از صفحهٔ «مدل‌ها») لازم است")
+def lyrics_model_name():
+    names = lyrics_model_names()
+    return names[0] if names else None
+
+
+_lyrics_trs = {}
+
+
+def _lyrics_with(name, a, engine_tr):
     if engine_tr is not None and engine_tr.name == name:
         tr = engine_tr
     else:
-        if _lyrics_tr["name"] != name:
+        if name not in _lyrics_trs:
+            if len(_lyrics_trs) >= 2:          # keep memory in check
+                _lyrics_trs.clear()
             t = core.Transcriber()
             t.load(name)
-            _lyrics_tr.update(tr=t, name=name)
-        tr = _lyrics_tr["tr"]
+            _lyrics_trs[name] = t
+        tr = _lyrics_trs[name]
+    if tr.tiny:
+        return core.clean_text(tr.transcribe(a, beam_size=5) or "", True)
+    with tr.lock:
+        segs, _ = tr.model.transcribe(a, language=None, task="transcribe", beam_size=5, vad_filter=False,
+                                      condition_on_previous_text=False, without_timestamps=True,
+                                      no_speech_threshold=0.9)
+        text = " ".join(s.text for s in segs)
+    return core.clean_text(text, True)
+
+
+_HALLU = ("موسیقی", "موزیک", "زیرنویس", "ادامه دارد", "music", "Music")
+
+
+def transcribe_lyrics(audio, engine_tr=None):
+    """The sung words of a clip (Persian, English, ...). Tries the next model when one hears nothing."""
+    import numpy as np
+    names = lyrics_model_names()
+    if not names:
+        raise RuntimeError("برای جست‌وجو با شعر آهنگ، یک مدل گفتار (از صفحهٔ «مدل‌ها») لازم است")
     start = int(len(audio) * 0.25) if len(audio) > SR * 90 else 0     # skip long intros
     a = audio[start: start + SR * 60].astype("float32")
     peak = float(np.max(np.abs(a))) if len(a) else 0
     if peak > 0:
         a = a / peak * 0.9
-    if tr.tiny:
-        return tr.transcribe(a, beam_size=5)
-    with tr.lock:
-        segs, _ = tr.model.transcribe(a, language="fa", task="transcribe", beam_size=5, vad_filter=False,
-                                      condition_on_previous_text=False, without_timestamps=True,
-                                      no_speech_threshold=0.9)
-        text = " ".join(s.text for s in segs)
-    return core.clean_text(text, True)
+    best = ""
+    for name in names[:3]:
+        try:
+            text = _lyrics_with(name, a, engine_tr)
+        except Exception as e:
+            log(f"lyrics with {name} failed: {e!r}")
+            continue
+        log(f"lyrics [{name}]: {text}")
+        if text.strip(" .") in _HALLU:
+            text = ""
+        if len(_words(text)) > len(_words(best)):
+            best = text
+        if len(_words(best)) >= 6:
+            break
+    return best
 
 
 _STOP = set("و در به از که را با این آن یه یک تو من ما رو هم ای اون این‌ها دیگه چی ها می".split())
@@ -620,28 +651,45 @@ def _flux(x, hop=320, n=1024):
     return ((d - d.mean()) / (d.std() + 1e-9)).astype("float32")
 
 
-def verify_audio(clip, cand):
-    """(score, offset_seconds, speed): ~0.9+ when the clip is part of the candidate, ~0.1 when not."""
+def _xcorr(a, B, fB, N):
     import numpy as np
-    b = _flux(cand)
-    best = (0.0, 0.0, 1.0)
-    for sp in (1.0, 1.2, 1.25, 1.1, 0.85, 0.9):
+    c = np.fft.irfft(fB * np.conj(np.fft.rfft(a, N)), N)[: len(B) - len(a) + 1] / len(a)
+    i = int(c.argmax())
+    return float(c[i]), i
+
+
+def verify_audio(clip, cand):
+    """(score, offset_seconds, speed): ~0.8-1.0 when the clip is part of the candidate, <0.5 when not.
+    Reels are often 'slowed + reverb' or sped up, so every playback speed from 0.70x to 1.40x is tried."""
+    import numpy as np
+    B = _flux(cand)
+    clip = clip[: SR * 40]
+    if len(B) < 100:
+        return (0.0, 0.0, 1.0)
+    N = 1 << (len(B) + int(len(clip) * 1.45 / 320) + 2).bit_length()
+    fB = np.fft.rfft(B, N)
+
+    def at(sp):
         c0 = clip if sp == 1.0 else np.interp(np.linspace(0, len(clip) - 1, int(len(clip) * sp)),
                                               np.arange(len(clip)), clip).astype("float32")
-        a = _flux(c0[: SR * 40])
-        if len(b) <= len(a) or len(a) < 50:
-            continue
-        N = 1 << (len(a) + len(b) - 1).bit_length()
-        c = np.fft.irfft(np.fft.rfft(b, N) * np.conj(np.fft.rfft(a, N)), N)[: len(b) - len(a) + 1] / len(a)
-        i = int(c.argmax())
-        if c[i] > best[0]:
-            best = (float(min(1.0, c[i])), i * 320 / SR, sp)
-        if best[0] > 0.6:
-            break
-    return best
+        A = _flux(c0)
+        if len(A) < 50 or len(A) >= len(B):
+            return (0.0, 0)
+        return _xcorr(A, B, fB, N)
+
+    best = (0.0, 0, 1.0)
+    for sp in [round(x, 3) for x in np.arange(0.70, 1.401, 0.025)]:
+        sc, i = at(sp)
+        if sc > best[0]:
+            best = (sc, i, sp)
+    for sp in (best[2] - 0.0125, best[2] - 0.006, best[2] + 0.006, best[2] + 0.0125):    # fine-tune the speed
+        sc, i = at(round(sp, 4))
+        if sc > best[0]:
+            best = (sc, i, round(sp, 4))
+    return (float(min(1.0, best[0])), best[1] * 320 / SR, best[2])
 
 
-VERIFIED = 0.45
+VERIFIED = 0.7
 
 
 def candidate_audio(hit, cfg):
