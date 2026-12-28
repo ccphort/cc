@@ -392,18 +392,12 @@ def _get(url, timeout=20):
 
 
 def lyrics_model_name():
-    """Best installed model for sung words: Whisper (handles music better), else the Telegram model."""
+    """Best installed model for sung words: the Telegram model (best on Persian songs in tests), else Whisper."""
     inst = core.installed_models()
-    for n in ("large-v3", "large-v3-turbo"):
+    for n in ("tg-fa", "tg-en-fa", "large-v3", "large-v3-turbo"):     # Telegram model hears sung Persian best
         if n in inst:
             return n
-    for n in inst:
-        if not core.is_tinyasr(n):
-            return n
-    for n in ("tg-fa", "tg-en-fa"):
-        if n in inst:
-            return n
-    return None
+    return inst[0] if inst else None
 
 
 def transcribe_lyrics(audio, engine_tr=None):
@@ -611,3 +605,105 @@ def musicfa_mp3(page_url):
         return None
     best = [l for l in links if "320" in l] or links
     return best[0].replace(" ", "%20")
+
+
+# ================================================================ verification: does a candidate really contain the clip?
+def _flux(x, hop=320, n=1024):
+    """Spectral-flux onset envelope (20 ms frames) — the song's 'rhythm fingerprint', robust to noise/volume."""
+    import numpy as np
+    if len(x) < n * 2:
+        return np.zeros(1, dtype="float32")
+    frames = np.lib.stride_tricks.sliding_window_view(x.astype("float32"), n)[::hop] * np.hanning(n).astype("float32")
+    S = np.log1p(np.abs(np.fft.rfft(frames, axis=1))[:, 2:200] * 10)
+    d = np.maximum(0, np.diff(S, axis=0)).sum(1)
+    d = d - np.convolve(d, np.ones(25) / 25, "same")
+    return ((d - d.mean()) / (d.std() + 1e-9)).astype("float32")
+
+
+def verify_audio(clip, cand):
+    """(score, offset_seconds, speed): ~0.9+ when the clip is part of the candidate, ~0.1 when not."""
+    import numpy as np
+    b = _flux(cand)
+    best = (0.0, 0.0, 1.0)
+    for sp in (1.0, 1.2, 1.25, 1.1, 0.85, 0.9):
+        c0 = clip if sp == 1.0 else np.interp(np.linspace(0, len(clip) - 1, int(len(clip) * sp)),
+                                              np.arange(len(clip)), clip).astype("float32")
+        a = _flux(c0[: SR * 40])
+        if len(b) <= len(a) or len(a) < 50:
+            continue
+        N = 1 << (len(a) + len(b) - 1).bit_length()
+        c = np.fft.irfft(np.fft.rfft(b, N) * np.conj(np.fft.rfft(a, N)), N)[: len(b) - len(a) + 1] / len(a)
+        i = int(c.argmax())
+        if c[i] > best[0]:
+            best = (float(min(1.0, c[i])), i * 320 / SR, sp)
+        if best[0] > 0.6:
+            break
+    return best
+
+
+VERIFIED = 0.45
+
+
+def candidate_audio(hit, cfg):
+    """Download a search result's audio to a temp file and decode it."""
+    import ytdl
+    tmp = tempfile.mkdtemp(prefix="typino-verify-")
+    try:
+        if hit["kind"] == "musicfa":
+            page, _ = _get(hit["page"])
+            links = sorted(set(re.findall(r"https?://[^\"' <>]+?\.mp3", page)))
+            if not links:
+                return None
+            small = [l for l in links if "128" in l] or links
+            hit["mp3"] = ([l for l in links if "320" in l] or links)[0].replace(" ", "%20")
+            url = small[0].replace(" ", "%20")
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            path = os.path.join(tmp, "a.mp3")
+            with urllib.request.urlopen(req, timeout=60) as r, open(path, "wb") as f:
+                f.write(r.read(25 * 1024 * 1024))
+        else:
+            if not ytdl.tools_ready():
+                return None
+            args = ytdl._base_args(cfg) + ["-f", "ba[filesize<25M]/ba/b", "-o", os.path.join(tmp, "a.%(ext)s"),
+                                           "--no-part", hit["page"]]
+            subprocess.run(args, capture_output=True, env=ytdl._env(), creationflags=ytdl.NO_WINDOW, timeout=120)
+            files = [os.path.join(tmp, f) for f in os.listdir(tmp)]
+            if not files:
+                return None
+            path = files[0]
+        return load_file(path)
+    except Exception as e:
+        log(f"candidate audio failed {hit.get('page')}: {e!r}")
+        return None
+    finally:
+        try:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def verify_hits(clip, hits, cfg, progress=None, top=5):
+    """Listen to the top results and compare them with the clip, like a person would. Verified ones go first."""
+    from concurrent.futures import ThreadPoolExecutor
+    cands = hits[:top]
+    done = [0]
+
+    def one(h):
+        a = candidate_audio(h, cfg)
+        if a is not None and len(a) > SR * 10:
+            h["verify"], h["offset"], h["speed"] = verify_audio(clip, a)
+        else:
+            h["verify"] = None
+        done[0] += 1
+        if progress:
+            progress(done[0], len(cands))
+        return h
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        list(ex.map(one, cands))
+    for h in cands:
+        log(f"verify {h.get('verify')} @{h.get('offset')} x{h.get('speed')}: {h['source']} {h['title']}")
+    ok = sorted([h for h in cands if (h.get("verify") or 0) >= VERIFIED], key=lambda h: -h["verify"])
+    rest = [h for h in hits if h not in ok]
+    return ok + rest

@@ -146,10 +146,22 @@ class LyricsHit(CardWidget):
         t = StrongBodyLabel(hit["title"])
         t.setWordWrap(True)
         t.setAlignment(Qt.AlignRight)
-        src = CaptionLabel(("بهترین تطبیق · " if best else "") + hit["source"])
+        src = CaptionLabel(("بهترین تطبیق · " if best and not hit.get("verify") else "") + hit["source"])
         src.setAlignment(Qt.AlignRight)
+        t.setAlignment(Qt.AlignRight)
         col.addWidget(t)
         col.addWidget(src)
+        v = hit.get("verify")
+        if v is not None and v >= songid.VERIFIED:
+            off = int(hit.get("offset") or 0)
+            sp = hit.get("speed") or 1.0
+            txt = f"✓ صدایش با فایل تو یکی است ({int(v * 100)}٪) · تکهٔ تو از دقیقهٔ {off // 60}:{off % 60:02d}"
+            if sp != 1.0:
+                txt += " · نسخهٔ " + ("تند‌شده" if sp > 1 else "کُندشده")
+            ok = CaptionLabel(fa_digits(txt))
+            ok.setAlignment(Qt.AlignRight)
+            ok.setTextColor(QColor("#2EA043"), QColor("#3FB950"))
+            col.addWidget(ok)
         lay.addLayout(col, 1)
         dl = PrimaryPushButton(FIF.DOWNLOAD, "دانلود") if best else PushButton(FIF.DOWNLOAD, "دانلود")
         dl.clicked.connect(self.download)
@@ -183,7 +195,7 @@ class LyricsHit(CardWidget):
             url = hit["page"]
             if hit["kind"] == "musicfa":
                 try:
-                    url = songid.musicfa_mp3(hit["page"]) or ""
+                    url = hit.get("mp3") or songid.musicfa_mp3(hit["page"]) or ""
                 except Exception:
                     log(traceback.format_exc())
                     url = ""
@@ -332,7 +344,8 @@ def build_songfinder(win):
                 "time": sng.get("found", ""), "thumb": sng.get("cover", ""), "thumb_ratio": "square",
                 "emoji": "musical_note",
                 "actions": [(FIF.DOWNLOAD, "دانلود آهنگ کامل", lambda s_=sng: song_download(
-                                win, "ytsearch1:" + s_["query"], s_["title"], s_["artist"], s_.get("cover", "")), "main"),
+                                win, s_.get("mp3") or ("ytsearch1:" + s_["query"]), s_["title"], s_["artist"],
+                                s_.get("cover", "")), "main"),
                             (FIF.VIDEO, "یوتیوب", lambda u=yt_url: QDesktopServices.openUrl(QUrl(u)), False),
                             (FIF.COPY, "کپی نام آهنگ", lambda s_=sng: (QGuiApplication.clipboard().setText(s_["query"]),
                                                                     win.toast("کپی شد", "success", 1200)), False),
@@ -419,15 +432,46 @@ def build_songfinder(win):
         eng.save()
         render_found()
 
-    def lyrics_hits(audio):
-        """Sung words -> songs (runs in a worker thread)."""
-        eng.call(lambda: status.setText("دارم شعر آهنگ را می‌نویسم..."))
-        heard = songid.transcribe_lyrics(audio, eng.tr)
+    def lyrics_hits(audio, heard=None, extra_text=""):
+        """Sung words -> search -> listen to the top results and keep the ones that really contain the clip."""
+        if heard is None:
+            eng.call(lambda: status.setText("دارم شعر آهنگ را می‌نویسم..."))
+            heard = songid.transcribe_lyrics(audio, eng.tr)
         log(f"lyrics heard: {heard}")
         if len(songid._words(heard)) < 3 or heard.strip(" .") in ("موسیقی", "موزیک", "زیرنویس", "ادامه دارد"):
+            heard = ""
+        query = " ".join(x for x in (heard, extra_text) if x).strip()
+        if not query:
             return "", []
-        hits = songid.search_by_lyrics(heard, cfg, lambda m: eng.call(lambda: status.setText(m)))
+        hits = songid.search_by_lyrics(query, cfg, lambda m: eng.call(lambda: status.setText(m)))
+        if hits and audio is not None:
+            hits = songid.verify_hits(audio, hits, cfg, lambda i, n: eng.call(
+                lambda: status.setText(fa_digits(f"دارم صدای نتیجه‌ها را با فایل تو مقایسه می‌کنم... ({i} از {n})"))))
+            # the same MP3 found twice on one site: keep one
+            seen, uniq = set(), []
+            for h in hits:
+                k = h.get("mp3") or h["page"]
+                if k not in seen:
+                    seen.add(k)
+                    uniq.append(h)
+            hits = uniq
         return heard, hits
+
+    def remember_hit(h):
+        """A verified lyrics result goes into «آهنگ‌های پیدا شده» like a Shazam match."""
+        def ui():
+            q = h["title"]
+            rec = cfg.setdefault("song_recent", [])
+            rec[:] = [r for r in rec if r.get("query") != q]
+            rec.insert(0, {"title": h["title"], "artist": h["source"], "query": q, "cover": h.get("cover", ""),
+                           "links": {"youtube": "https://www.youtube.com/results?search_query=" +
+                                     __import__("urllib.parse").parse.quote(q)},
+                           "found": time.strftime("%Y-%m-%d %H:%M:%S"), "page": h["page"], "mp3": h.get("mp3", "")})
+            del rec[200:]
+            eng.save()
+            render_found()
+            win.tray.showMessage("آهنگ پیدا شد 🎵", h["title"])
+        eng.call(ui)
 
     def by_lyrics(audio, intro_text):
         if state["busy"]:
@@ -459,6 +503,11 @@ def build_songfinder(win):
                     eng.call(lambda: status.setText("در حال گرفتن صدای لینک..."))
                 audio = get_audio()
                 state["audio"] = audio
+                # write down the sung words while Shazam is asked (saves time)
+                from concurrent.futures import ThreadPoolExecutor
+                pool = ThreadPoolExecutor(max_workers=1)
+                fut = pool.submit(songid.transcribe_lyrics, audio, eng.tr)
+                pool.shutdown(wait=False)
                 eng.call(lambda: status.setText("در حال شناسایی آهنگ..."))
                 song = None
                 net_err = None
@@ -477,11 +526,23 @@ def build_songfinder(win):
                     eng.call(ui)
                     return
                 # Shazam doesn't know it (common for Persian songs): search by the sung words
-                heard, hits = lyrics_hits(audio)
-                if not hits and hint:
+                eng.call(lambda: status.setText("دارم شعر آهنگ را می‌نویسم..."))
+                try:
+                    heard0 = fut.result(timeout=180)
+                except Exception:
+                    log(traceback.format_exc())
+                    heard0 = None
+                heard, hits = lyrics_hits(audio, heard0)
+                if not any((h.get("verify") or 0) >= songid.VERIFIED for h in hits) and hint:
                     eng.call(lambda: status.setText("جست‌وجو با عنوان ویدیو..."))
-                    hits = songid.search_by_lyrics(hint, cfg)
-                intro_text = ("شزم این آهنگ را نشناخت؛ از روی شعرش این‌ها پیدا شد:" if hits else
+                    _h, more = lyrics_hits(audio, "", hint)
+                    hits = [h for h in more if (h.get("verify") or 0) >= songid.VERIFIED] + hits + \
+                           [h for h in more if (h.get("verify") or 0) < songid.VERIFIED]
+                best = hits[0] if hits and (hits[0].get("verify") or 0) >= songid.VERIFIED else None
+                if best:
+                    remember_hit(best)
+                intro_text = ("پیدا شد ✓ صدای این آهنگ با فایل تو یکی است:" if best else
+                              "شزم این آهنگ را نشناخت؛ از روی شعرش این‌ها پیدا شد (هیچ‌کدام صدایش تأیید نشد):" if hits else
                               "شزم این آهنگ را نشناخت و از روی شعرش هم چیزی پیدا نشد." if heard else
                               "شزم این آهنگ را نشناخت و این تکه آوازی نداشت که از روی شعرش بگردم.")
                 if net_err is not None and not hits:

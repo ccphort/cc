@@ -2143,12 +2143,12 @@ def run(tray_mode=False, ui_selftest=None):
         win.show()
         def snap():
             win.song_show_hits([
-                {"title": "دلم گرفته - سیروان خسروی | آلبوم ساعت ۹", "page": "https://www.youtube.com", "cover": "",
-                 "source": "یوتیوب", "kind": "youtube"},
-                {"title": "سیروان خسروی دلم گرفته", "page": "https://music-fa.com", "cover": "",
-                 "source": "موزیکفا", "kind": "musicfa"}],
-                "اشکام پایین میاد رو گونم. شاید سرنوشت ما همین بود. بی تو من تنها بمونم.",
-                "شزم این آهنگ را نشناخت؛ از روی شعرش این‌ها پیدا شد:")
+                {"title": "سردی دستامو نبین این من تب دارو نبین شایان یو", "page": "https://music-fa.com", "cover": "",
+                 "source": "موزیکفا", "kind": "musicfa", "verify": 1.0, "offset": 47.0, "speed": 1.0},
+                {"title": "Shayan Yo - Tab Dar | Visualizer", "page": "https://www.youtube.com", "cover": "",
+                 "source": "یوتیوب", "kind": "youtube", "verify": 0.12}],
+                "قرار ما که این نبود چقدر دلار رفیق شدی دستامو نبین این من تب دار و نبین",
+                "پیدا شد ✓ صدای این آهنگ با فایل تو یکی است:")
             eng = win.engine
             # demo data for the collection views
             for i, (t_, a_) in enumerate([("Monkeys Spinning Monkeys", "Kevin MacLeod"), ("دلم گرفته", "سیروان خسروی"),
