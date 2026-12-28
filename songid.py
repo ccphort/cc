@@ -221,7 +221,7 @@ def recognize(audio, cfg, progress=None):
             payload = {"timezone": sig.timezone, "signature": {"uri": sig.signature.uri,
                                                                "samplems": sig.signature.samples},
                        "timestamp": sig.timestamp, "context": {}, "geolocation": {}}
-            await asyncio.sleep(0.8)        # be gentle: rapid-fire requests get rate-limited (HTTP 429)
+            await asyncio.sleep(1.5)        # be gentle: rapid-fire requests get rate-limited (HTTP 429)
             for wait in (4, 10, None):
                 try:
                     return await asyncio.get_running_loop().run_in_executor(None, shazam_post, payload, cfg)
@@ -526,6 +526,22 @@ def html_unescape(s):
     return " ".join(html.unescape(s or "").split())
 
 
+def _flat(text):
+    """Letters only, no spaces/ZWNJ, unified letters: lets 'تبدار' match 'تب دارو'."""
+    t = core.clean_text(text or "", True).replace("آ", "ا").replace("ة", "ه").replace("أ", "ا")
+    return "".join(re.findall(r"\w", t)).lower()
+
+
+def _fuzzy(heard, cand):
+    """Characters of `heard` found in `cand` as runs of 5+ letters, scaled to about one point per word."""
+    if not heard or not cand:
+        return 0.0
+    import difflib
+    sm = difflib.SequenceMatcher(None, heard, cand, autojunk=False)
+    got = sum(b.size for b in sm.get_matching_blocks() if b.size >= 5)
+    return round(got / 5.0, 2)
+
+
 def search_by_lyrics(text, cfg, progress=None):
     """Songs whose title/lyrics match `text` (sung words or a name), best first."""
     qs = _queries(text)
@@ -534,11 +550,14 @@ def search_by_lyrics(text, cfg, progress=None):
     found = {}
     qwords = set(_words(text)) - _STOP
 
+    heard_flat = _flat(text)
+
     def add(items, bonus):
         for it in items:
             key = it["page"]
             hay = set(_words(it["title"] + " " + it["text"]))
-            score = len(qwords & hay) + bonus
+            # word overlap + how much of the sung text appears in the title/snippet (spacing/ASR-error tolerant)
+            score = len(qwords & hay) + bonus + _fuzzy(heard_flat, _flat(it["title"] + " " + it["text"][:600]))
             if key in found:
                 found[key]["score"] += 1
             else:
