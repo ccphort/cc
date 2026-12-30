@@ -12,7 +12,7 @@ import urllib.request
 
 APP_NAME = "SedaNevis"
 APP_TITLE = "تایپینو"
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 SAMPLE_RATE = 16000
 AUTHOR = "محمد قاسمی"
 TELEGRAM = "https://t.me/ccphort"
@@ -100,10 +100,25 @@ DEFAULTS = {
     "yt_recent": [],
     "song_folder": "",         # "" = Music folder
     "song_recent": [],
+    "filler_removal": True,    # drop «اِم، اوم، um, uh» from dictation
+    "snippets": [],            # [{"trigger": "امضای من", "text": "..."}]
+    "assistant_hotkey": "f10", # hold to give a voice command ("" = off)
+    "assistant_log": [],
+    "convert_folder": "",
+    "convert_recent": [],
+    "sendto": False,
 }
 
 # نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
 CHANGELOG = {
+    "2.4.0": [
+        "دکمه‌های کوچک کردن، بزرگ کردن و بستن پنجره دوباره کار می‌کنند",
+        "مبدل فایل: عکس (HEIC، WEBP، PNG، JPG، ICO...)، صدا، ویدیو، GIF، کم‌حجم کردن ویدیو، PDF به عکس و چند فایل در یک PDF",
+        "متن و زیرنویس SRT از هر فایل صوتی یا ویدیویی با مدل گفتار تایپینو",
+        "دستیار صوتی: کلید F10 را نگه دار و بگو «کروم رو باز کن»، «ساعت چنده»، «تایمر ده دقیقه»، «صدا رو کم کن»...",
+        "میانبرهای صوتی: یک عبارت بگو تا متن کامل (امضا، آدرس...) نوشته شود؛ و حذف خودکار «اِم، اوم» از متن",
+        "تبدیل فایل از منوی راست‌کلیک ویندوز (Send to)",
+    ],
     "2.3.0": [
         "ظاهر تازهٔ داشبوردی: پس‌زمینهٔ یاسی روشن، منوی کناری سفید و گرد، بنر بنفش خوش‌آمدگویی و کارت‌های سفید سایه‌دار",
         "داشبورد دو ستونه: هدف امروز، آهنگ‌های اخیر و دانلودهای اخیر کنار تاریخچه",
@@ -378,8 +393,44 @@ def apply_voice_commands(t):
     return t.strip(" ")
 
 
+_FILLERS = None
+
+
+def remove_fillers(t):
+    """Drop hesitation sounds (اِم، اوم، ااا، um, uh, ...) that people say while thinking."""
+    import re
+    global _FILLERS
+    if _FILLERS is None:
+        fa = r"(?:اِ?م{2,}|اِم|اوم+|ام{3,}|ا{3,}|اِ{2,}|ئه+|اه{3,}|هوم+|مم{2,})"
+        en = r"(?:u+m+|u+h+|e+r+m+|e+h+|h+m{2,}|a+h{2,})"
+        _FILLERS = re.compile(r"(?:(?<=\s)|^)(?:" + fa + "|" + en + r")(?:[،,.]?)(?=\s|$|[،,.؟?!])", re.IGNORECASE)
+    out = _FILLERS.sub("", t)
+    out = re.sub(r"\s+([،,.؟?!؛])", r"\1", out)
+    out = re.sub(r"^[،,]\s*", "", out)
+    out = re.sub(r"\s{2,}", " ", out)
+    return out.strip()
+
+
+def snippet_for(text, cfg):
+    """If the whole utterance is a snippet's trigger, return the snippet's text."""
+    snips = cfg.get("snippets") or []
+    if not snips:
+        return None
+    import assistant
+    n = assistant.norm(text)
+    for s in snips:
+        if s.get("trigger") and assistant.norm(s["trigger"]) == n:
+            return s.get("text", "")
+    return None
+
+
 def postprocess(text, cfg):
+    snip = snippet_for(text, cfg)
+    if snip is not None:
+        return snip
     t = text
+    if cfg.get("filler_removal", True):
+        t = remove_fillers(t)
     for e in cfg.get("dictionary", []):
         if e.get("from") and e.get("to"):
             t = t.replace(e["from"], e["to"])
@@ -1142,6 +1193,31 @@ def set_autostart(on):
                 winreg.DeleteValue(k, APP_NAME)
     except Exception as e:
         log(f"autostart: {e}")
+
+
+def sendto_path():
+    return os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\SendTo", "تایپینو - تبدیل فایل.lnk")
+
+
+def set_sendto(on):
+    """Add/remove «تایپینو - تبدیل فایل» in Explorer's right-click › Send to menu."""
+    try:
+        p = sendto_path()
+        if not on:
+            if os.path.exists(p):
+                os.remove(p)
+            return True
+        import subprocess
+        exe = sys.executable
+        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK);"
+              "$s.TargetPath=$env:EXE;$s.Arguments='--convert';$s.IconLocation=$env:EXE+',0';$s.Save()")
+        env = dict(os.environ, LNK=p, EXE=exe)
+        subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], env=env,
+                       timeout=20, creationflags=0x08000000 if sys.platform == "win32" else 0)
+        return os.path.exists(p)
+    except Exception as e:
+        log(f"sendto: {e}")
+        return False
 
 
 # ---------------------------------------------------------------- app updates

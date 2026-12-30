@@ -170,6 +170,7 @@ class Engine(QObject):
     mtChanged = Signal(str)
     ytTriggered = Signal()
     liveText = Signal(str)
+    commandHeard = Signal(str)
     _invoke = Signal(object)
 
     def __init__(self, cfg, history, stats=None):
@@ -186,6 +187,8 @@ class Engine(QObject):
         self.paste_after = True
         self.hooks = []
         self.capturing = False
+        self.command_mode = False
+        self.assist_hooks = []
         self._invoke.connect(lambda f: f())
 
     def call(self, fn):
@@ -348,6 +351,42 @@ class Engine(QObject):
         except Exception:
             log(traceback.format_exc())
             self.call(lambda: self.notify.emit("کلید میانبر فعال نشد (log.txt)", "error", 5000))
+
+    def bind_assistant_hotkey(self):
+        try:
+            import keyboard
+            for h in self.assist_hooks:
+                try:
+                    keyboard.unhook(h)
+                except Exception:
+                    pass
+            self.assist_hooks = []
+            key = self.cfg.get("assistant_hotkey", "f10")
+            if not key or key == self.cfg.get("hotkey"):
+                return
+            self.assist_hooks.append(keyboard.on_press_key(key, lambda e: self.start_command(), suppress=True))
+            self.assist_hooks.append(keyboard.on_release_key(key, lambda e: self.stop_command(), suppress=True))
+            log(f"assistant hotkey bound: {key}")
+        except Exception:
+            log(traceback.format_exc())
+
+    def start_command(self):
+        """Record a voice command for the assistant (hold the assistant key)."""
+        if self.state == "recording":
+            return False
+        if self.state != "ready":
+            self.start_rec(False)          # shows the right warning
+            return False
+        self.command_mode = True
+        self.start_rec(False)
+        if self.state != "recording":
+            self.command_mode = False
+            return False
+        return True
+
+    def stop_command(self):
+        if self.command_mode and self.state == "recording":
+            self.stop_rec()
 
     def bind_yt_hotkey(self):
         try:
@@ -519,11 +558,25 @@ class Engine(QObject):
         audio = self.rec.stop()
         if self.cfg.get("play_sounds", True):
             core.beep("stop")
+        command, self.command_mode = self.command_mode, False
         if len(audio) < core.SAMPLE_RATE * 0.4:
             self.set_state("ready")
             return
         self.set_state("busy")
         paste = self.paste_after
+        if command:
+            def cmd_work():
+                text = ""
+                try:
+                    text = self.tr.transcribe(audio, core.QUALITY_BEAM.get(self.cfg.get("quality"), 5), False,
+                                              core.prompt_for(self.cfg))
+                    log(f"command: {text}")
+                except Exception:
+                    log(traceback.format_exc())
+                self.set_state("ready")
+                self.call(lambda: self.commandHeard.emit(text))
+            threading.Thread(target=cmd_work, daemon=True).start()
+            return
 
         def work():
             try:
@@ -1179,6 +1232,8 @@ def build_settings(win):
     card(g, "memo", "فاصله بعد از هر جمله", "جمله‌های پشت سر هم به هم نمی‌چسبند", switch(None, "add_space"))
     card(g, "writing_hand", "علامت‌های فارسی", "تبدیل , ? ; به ، ؟ ؛ و ي/ك عربی به ی/ک فارسی", switch(None, "persian_punct"))
     card(g, "card_index_dividers", "نگه داشتن تاریخچه", "متن‌ها فقط روی همین کامپیوتر ذخیره می‌شوند", switch(None, "keep_history"))
+    card(g, "sparkles", "حذف «اِم، اوم» از متن", "صداهای مکث مثل اِم، اوم، ااا و um/uh نوشته نمی‌شوند",
+         switch(None, "filler_removal"))
     card(g, "speech_balloon", "فرمان صوتی", "بگو «نقطه»، «ویرگول»، «علامت سوال»، «علامت تعجب»، «دو نقطه» یا «خط بعد»",
          switch(None, "voice_commands"))
     card(g, "bullseye", "ارقام", "عددها با ارقام فارسی نوشته شوند یا انگلیسی",
@@ -1228,6 +1283,22 @@ def build_settings(win):
     auto.setChecked(core.autostart_enabled())
     auto.checkedChanged.connect(lambda v: core.set_autostart(bool(v)))
     card(g, "rocket", "اجرا همراه با ویندوز", "بی‌صدا کنار ساعت اجرا می‌شود", auto)
+    sendto_sw = SwitchButton()
+    sendto_sw.setOnText("روشن")
+    sendto_sw.setOffText("خاموش")
+    sendto_sw.setChecked(bool(cfg.get("sendto")) and os.path.exists(core.sendto_path()))
+
+    def set_sendto(v):
+        ok = core.set_sendto(bool(v))
+        cfg["sendto"] = bool(v) and ok
+        eng.save()
+        if v and not ok:
+            sendto_sw.setChecked(False)
+            win.toast("اضافه نشد (log.txt)", "error", 3000)
+        elif v:
+            win.toast("روی فایل‌ها راست‌کلیک کن ← Send to ← تایپینو - تبدیل فایل", "success", 4500)
+    sendto_sw.checkedChanged.connect(set_sendto)
+    card(g, "package", "تبدیل فایل از منوی راست‌کلیک", "در ویندوز: راست‌کلیک روی فایل‌ها ← Send to ← تایپینو", sendto_sw)
     card(g, "laptop", "بستن پنجره = رفتن کنار ساعت", "با بستن داشبورد، تایپینو همچنان کار می‌کند",
          switch(None, "close_to_tray"))
     folder = PushButton(FIF.FOLDER, "باز کردن")
@@ -1838,6 +1909,8 @@ def build_dictionary(win):
     lay.addLayout(box)
     empty = CaptionLabel("هنوز کلمه‌ای اضافه نکردی.")
     lay.addWidget(empty)
+    import ui_tools
+    ui_tools.add_snippets(win, lay)
     lay.addStretch(1)
 
     def render():
@@ -2106,10 +2179,15 @@ class MainWindow(FluentWindow):
         self.yt_page = ui_yt.build_downloader(self)
         import ui_song
         self.song_page = ui_song.build_songfinder(self)
+        import ui_tools
+        self.convert_page = ui_tools.build_converter(self)
+        self.assist_page = ui_tools.build_assistant(self)
         self.addSubInterface(self.home, emo("house"), "خانه")
         self.addSubInterface(self.translate_page, emo("globe_with_meridians"), "مترجم")
         self.addSubInterface(self.yt_page, emo("clapper_board"), "دانلودر یوتیوب")
         self.addSubInterface(self.song_page, emo("headphone"), "آهنگ‌یاب")
+        self.addSubInterface(self.convert_page, emo("package"), "مبدل فایل")
+        self.addSubInterface(self.assist_page, emo("speech_balloon"), "دستیار صوتی")
         self.addSubInterface(self.stats_page, emo("bar_chart"), "آمار")
         self.addSubInterface(self.dict_page, emo("books"), "واژه‌نامه")
         self.addSubInterface(self.models, emo("robot"), "مدل‌ها")
@@ -2127,6 +2205,8 @@ class MainWindow(FluentWindow):
                                      (self.translate_page, "globe_with_meridians", "مترجم", False),
                                      (self.yt_page, "clapper_board", "دانلودر یوتیوب", False),
                                      (self.song_page, "headphone", "آهنگ‌یاب", False),
+                                     (self.convert_page, "package", "مبدل فایل", False),
+                                     (self.assist_page, "speech_balloon", "دستیار صوتی", False),
                                      (self.stats_page, "bar_chart", "آمار", False),
                                      (self.dict_page, "books", "واژه‌نامه", False),
                                      (self.models, "robot", "مدل‌ها", False),
@@ -2140,6 +2220,7 @@ class MainWindow(FluentWindow):
         swl.setContentsMargins(0, 44, 16, 16)
         swl.addWidget(self.sidebar)
         self.hBoxLayout.insertWidget(0, side_wrap)
+        self.titleBar.raise_()             # keep minimise / maximise / close above the side panel
         self.stackedWidget.currentChanged.connect(lambda _i: self._on_page())
         setCustomStyleSheet(self.stackedWidget, "StackedWidget{border:none;background:transparent}",
                             "StackedWidget{border:none;background:transparent}")
@@ -2163,6 +2244,8 @@ class MainWindow(FluentWindow):
         engine.hotkeyChanged.connect(lambda _n: self.refresh_status())
         engine.ytTriggered.connect(lambda: self.yt.from_clipboard())
         engine.liveText.connect(self.overlay.show_live)
+        engine.commandHeard.connect(self.run_command)
+        self.timers = []
 
         self.tray = Tray(self)
         self.tray.show()
@@ -2170,6 +2253,58 @@ class MainWindow(FluentWindow):
         scr = QGuiApplication.primaryScreen().availableGeometry()
         self.move(scr.center().x() - self.width() // 2, scr.center().y() - self.height() // 2)
         self.refresh_status()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if hasattr(self, "titleBar"):
+            self.titleBar.raise_()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.titleBar.raise_()
+
+    def run_command(self, text):
+        import assistant
+        if hasattr(self, "assist_test_btn"):
+            self.assist_test_btn.setText("امتحان با صدا")
+        r = assistant.parse(text)
+        if r.action == "timer":
+            secs, label = r.data["secs"], r.data.get("label", "")
+            t = QTimer(self)
+            t.setSingleShot(True)
+
+            def ring(t=t, label=label, secs=secs):
+                msg = "⏰ وقت تمام شد" + (f": {label}" if label else f" ({assistant._dur(secs)})")
+                for i in range(3):
+                    QTimer.singleShot(i * 700, lambda: core.beep("start"))
+                self.overlay.show_msg(msg, "#7C6CF2", 9000)
+                self.tray.showMessage("تایمر تایپینو", msg, QSystemTrayIcon.Information, 9000)
+                if t in self.timers:
+                    self.timers.remove(t)
+            t.timeout.connect(ring)
+            t.start(int(secs * 1000))
+            self.timers.append(t)
+        elif r.ok and r.action not in ("say", None):
+            assistant.execute(r)
+        color = "#2EA043" if r.ok else "#E8912D"
+        self.overlay.show_msg(r.text, color, 4500 if r.action == "say" else 2600)
+        if self.isActiveWindow():
+            self.toast(r.text, "success" if r.ok else "warning", 3000)
+        if text.strip():
+            log_ = self.engine.cfg.setdefault("assistant_log", [])
+            log_.append({"said": text.strip(), "result": r.text, "ok": r.ok, "time": time.strftime("%Y-%m-%d %H:%M")})
+            self.engine.cfg["assistant_log"] = log_[-30:]
+            self.engine.save()
+            if hasattr(self, "render_assistant"):
+                self.render_assistant()
+
+    def open_files_for_convert(self, paths):
+        paths = [p for p in paths if p and os.path.exists(p)]
+        if not paths:
+            return
+        self.show_window()
+        self.switchTo(self.convert_page)
+        self.convert_add_files(paths)
 
     def _on_page(self):
         page = self.stackedWidget.currentWidget()
@@ -2216,7 +2351,9 @@ class MainWindow(FluentWindow):
     # ---------- engine events
     def on_state(self, s):
         self.refresh_status()
-        if s == "recording":
+        if s == "recording" and self.engine.command_mode:
+            self.overlay.show_msg("دستیار گوش می‌دهد... دستور را بگو", "#7C6CF2")
+        elif s == "recording":
             self.overlay.show_msg("در حال گوش دادن...", STATE_COLOR["recording"])
         elif s == "busy":
             self.overlay.show_msg("در حال نوشتن...", STATE_COLOR["busy"])
@@ -2352,11 +2489,14 @@ def run(tray_mode=False, ui_selftest=None):
     app.setApplicationName(core.APP_NAME)
     app.setQuitOnLastWindowClosed(False)
 
+    convert_files = []
+    if "--convert" in sys.argv:
+        convert_files = sys.argv[sys.argv.index("--convert") + 1:]
     if not ui_selftest:
         sock = QLocalSocket()
         sock.connectToServer(IPC_NAME)
         if sock.waitForConnected(300):
-            sock.write(b"show")
+            sock.write(("convert\n" + "\n".join(convert_files)).encode("utf-8") if convert_files else b"show")
             sock.waitForBytesWritten(300)
             return 0
         QLocalServer.removeServer(IPC_NAME)
@@ -2402,7 +2542,11 @@ def run(tray_mode=False, ui_selftest=None):
             job["dl"] = None
             win.yt._status(job, 42.0, "1.2MiB/s", "00:12", "دانلود صدا")
             win.yt.render("song")
-            for page in (win.home, win.yt_page, win.song_page, win.translate_page, win.stats_page, win.dict_page, win.settings, win.models, win.about, win.update_page):
+            win.convert_add_files(["/tmp/ct/a.png", "/tmp/ct/b.webp", "/tmp/ct/v.mp4"][:2])
+            win.run_command("ساعت چنده")
+            win.run_command("تایمر ده دقیقه برای چای")
+            win.run_command("فتوشاپ رو باز کن")
+            for page in (win.convert_page, win.assist_page, win.home, win.yt_page, win.song_page, win.translate_page, win.stats_page, win.dict_page, win.settings, win.models, win.about, win.update_page):
                 win.switchTo(page)
                 t = time.time()
                 while time.time() - t < 0.8:
@@ -2489,13 +2633,26 @@ def run(tray_mode=False, ui_selftest=None):
 
     server = QLocalServer()
     server.listen(IPC_NAME)
-    server.newConnection.connect(lambda: (server.nextPendingConnection(), win.show_window()))
+    def on_conn():
+        conn = server.nextPendingConnection()
+        data = b""
+        if conn is not None and conn.waitForReadyRead(800):
+            data = bytes(conn.readAll())
+        msg = data.decode("utf-8", "replace")
+        if msg.startswith("convert\n"):
+            win.open_files_for_convert(msg.split("\n")[1:])
+        else:
+            win.show_window()
+    server.newConnection.connect(on_conn)
     win._server = server
 
     if not tray_mode:
         win.show_window()
     engine.bind_hotkey()
     engine.bind_yt_hotkey()
+    engine.bind_assistant_hotkey()
+    if convert_files:
+        QTimer.singleShot(600, lambda: win.open_files_for_convert(convert_files))
     engine.load_model()
     if cfg.get("check_updates", True):
         QTimer.singleShot(8000, lambda: win.check_update(True))

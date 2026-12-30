@@ -399,6 +399,19 @@ class Sidebar(QFrame):
         self.set_update(False)
         shadow(self, 36, 22, 4)
 
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        n, H = len(self.buttons), self.height()
+        if H >= 96 + n * 47 + 196:
+            h, card = 44, True
+        elif H >= 96 + n * 42 + 196:
+            h, card = 39, True
+        else:
+            h, card = (39 if H < 96 + n * 47 else 44), False
+        self.card.setVisible(card)
+        for b in self.buttons.values():
+            b.setFixedHeight(h)
+
     def add(self, page, emoji, text, bottom=False):
         b = NavButton(emoji, text)
         b.clicked.connect(lambda: self.pageClicked.emit(page))
@@ -456,7 +469,7 @@ def user_name(cfg):
         return ""
 
 
-def page_hero(area, lay, title, sub, emoji, side=None, height=170):
+def page_hero(area, lay, title, sub, emoji, side=None, height=184):
     """Swap a page's plain title for the purple banner; returns the hero (its .sub is the intro label)."""
     while area.head.count():
         it = area.head.takeAt(0)
