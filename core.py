@@ -12,7 +12,7 @@ import urllib.request
 
 APP_NAME = "SedaNevis"
 APP_TITLE = "تایپینو"
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 SAMPLE_RATE = 16000
 AUTHOR = "محمد قاسمی"
 TELEGRAM = "https://t.me/ccphort"
@@ -75,8 +75,8 @@ DEFAULTS = {
     "play_sounds": True,
     "persian_punct": True,
     "keep_history": True,
-    "theme": "dark",           # auto | light | dark
-    "accent": "orange",        # orange | windows | blue | purple | green | pink
+    "theme": "light",          # auto | light | dark
+    "accent": "violet",        # violet | orange | windows | blue | purple | green | pink
     "voice_commands": True,
     "digits": "persian",       # persian | english
     "overlay_pos": "bottom",   # bottom | top
@@ -104,6 +104,12 @@ DEFAULTS = {
 
 # نمایش داده می‌شود در پنجرهٔ «چه چیزی تازه است» بعد از هر به‌روزرسانی
 CHANGELOG = {
+    "2.3.0": [
+        "ظاهر تازهٔ داشبوردی: پس‌زمینهٔ یاسی روشن، منوی کناری سفید و گرد، بنر بنفش خوش‌آمدگویی و کارت‌های سفید سایه‌دار",
+        "داشبورد دو ستونه: هدف امروز، آهنگ‌های اخیر و دانلودهای اخیر کنار تاریخچه",
+        "بنر بالای آهنگ‌یاب و دانلودر یوتیوب، کارت‌های آمار با آیکون‌های رنگی",
+        "رنگ تازهٔ «بنفش یاسی» و تنظیم «اسم تو» برای خوش‌آمدگویی؛ حالت تیره هم با همین طراحی",
+    ],
     "2.2.0": [
         "آهنگ‌های «Slowed + Reverb» و تند‌شدهٔ ریلزها هم شناخته و تأیید می‌شوند (هر سرعتی از ۰٫۷ تا ۱٫۴ برابر)",
         "آهنگ‌های انگلیسی و زبان‌های دیگر هم از روی شعر پیدا می‌شوند (اگر مدل تلگرام چیزی نشنید، ویسپر امتحان می‌شود)",
@@ -228,6 +234,8 @@ def load_config():
     # v1.0 kept beam_size directly
     if not cfg.get("v12_migrated"):
         cfg["theme"], cfg["accent"], cfg["v12_migrated"] = "dark", "orange", True
+    if not cfg.get("v23_look"):            # v2.3 dashboard look: light lavender + violet, once
+        cfg["theme"], cfg["accent"], cfg["v23_look"] = "light", "violet", True
     if "beam_size" in cfg:
         b = cfg.pop("beam_size")
         cfg["quality"] = "fast" if b <= 1 else ("balanced" if b <= 3 else "accurate")

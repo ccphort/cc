@@ -494,10 +494,10 @@ def build_downloader(win):
         return (f"لینک ویدیوی یوتیوب را کپی کن و کلید {key_label(k)} را بزن؛ "
                 "کیفیت را انتخاب می‌کنی و فایل در پوشه‌ای که تعیین کرده‌ای ذخیره می‌شود. "
                 "موتور دانلود yt-dlp است؛ رایگان و متن‌باز.")
-    intro = BodyLabel(intro_text(cfg.get("yt_hotkey", "ctrl+alt+d")))
-    intro.setWordWrap(True)
-    win.yt_intro = intro
-    lay.addWidget(intro)
+    import ui_theme
+    hero = ui_theme.page_hero(area, lay, "دانلودر یوتیوب", intro_text(cfg.get("yt_hotkey", "ctrl+alt+d")),
+                              "clapper_board", "film_frames")
+    win.yt_intro = hero.sub
 
     # ---- tools card
     tc = CardWidget()

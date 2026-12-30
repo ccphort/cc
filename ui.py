@@ -61,7 +61,7 @@ def fmt_bytes(n):
     return f"{n / 1024 ** 2:.0f} مگ"
 
 
-ACCENTS = {"orange": ("نارنجی", "#FF7A1A"), "windows": ("رنگ ویندوز", None), "blue": ("آبی", "#0A84FF"),
+ACCENTS = {"violet": ("بنفش یاسی", "#6C5CE7"), "orange": ("نارنجی", "#FF7A1A"), "windows": ("رنگ ویندوز", None), "blue": ("آبی", "#0A84FF"),
            "purple": ("بنفش", "#9B5DE5"), "green": ("سبز", "#2EB872"), "pink": ("صورتی", "#F25C9A")}
 
 
@@ -685,13 +685,16 @@ def page_shell(name, title, emoji=None):
     inner = QWidget()
     inner.setStyleSheet("background:transparent")
     lay = QVBoxLayout(inner)
-    lay.setContentsMargins(36, 28, 36, 28)
-    lay.setSpacing(14)
+    lay.setContentsMargins(28, 14, 28, 24)
+    lay.setSpacing(16)
     head = QHBoxLayout()
     head.setSpacing(12)
     if emoji:
-        head.addWidget(Emoji(emoji, 40))
-    head.addWidget(TitleLabel(title))
+        import ui_theme
+        head.addWidget(ui_theme.IconTile(emoji, ui_theme.VIOLET, 48))
+    tl = TitleLabel(title)
+    tl.setFont(QFont(APP_FONT, 18, QFont.Bold))
+    head.addWidget(tl)
     head.addStretch(1)
     lay.addLayout(head)
     area.head = head
@@ -705,16 +708,21 @@ class StatCard(SimpleCardWidget):
     def __init__(self, icon, title, value):
         super().__init__()
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 14)
-        iw = Emoji(icon, 34) if isinstance(icon, str) else IconWidget(icon)
+        lay.setContentsMargins(16, 16, 16, 16)
+        import ui_theme
+        StatCard._n = getattr(StatCard, "_n", -1) + 1
+        iw = ui_theme.IconTile(icon, ui_theme.TILE_COLORS[StatCard._n % len(ui_theme.TILE_COLORS)], 50) \
+            if isinstance(icon, str) else IconWidget(icon)
         if not isinstance(icon, str):
             iw.setFixedSize(22, 22)
         lay.addWidget(iw)
-        lay.addSpacing(10)
+        lay.addSpacing(8)
         col = QVBoxLayout()
         col.setSpacing(2)
         self.cap = CaptionLabel(title)
+        self.cap.setTextColor(QColor(130, 125, 150), QColor(170, 165, 190))
         self.val = StrongBodyLabel(value)
+        self.val.setFont(QFont(APP_FONT, 13, QFont.Bold))
         self.val.setAlignment(Qt.AlignAbsolute | Qt.AlignRight | Qt.AlignVCenter)
         self.cap.setAlignment(Qt.AlignAbsolute | Qt.AlignRight | Qt.AlignVCenter)
         col.addWidget(self.cap)
@@ -755,16 +763,39 @@ class HistoryCard(CardWidget):
 
 # ================================================================ pages
 def build_home(win):
+    import ui_theme as T
     eng = win.engine
-    area, lay = page_shell("home", "تایپینو", "studio_microphone")
+    area, lay = page_shell("home", "", None)
+    while area.head.count():                       # the home page has its own top bar instead of a title
+        it = area.head.takeAt(0)
+        if it.widget():
+            it.widget().deleteLater()
+
+    # ---- top bar: search, theme, update bell, avatar
+    top = area.head
+    win.home_search = SearchLineEdit()
+    win.home_search.setPlaceholderText("جست‌وجو در متن‌هایی که گفتی...")
+    win.home_search.setFixedWidth(320)
+    top.addWidget(win.home_search)
+    top.addStretch(1)
     win.theme_btn = TransparentToolButton()
     win.theme_btn.setFixedSize(40, 40)
-    win.theme_btn.setIconSize(QSize(26, 26))
+    win.theme_btn.setIconSize(QSize(24, 24))
+    win.bell_btn = TransparentToolButton(emo("light_bulb"))
+    win.bell_btn.setFixedSize(40, 40)
+    win.bell_btn.setIconSize(QSize(24, 24))
+    win.bell_btn.setToolTip("به‌روزرسانی")
+    win.bell_btn.clicked.connect(lambda: win.switchTo(win.update_page))
 
     def sync_theme_btn():
         dark = isDarkTheme()
         win.theme_btn.setIcon(emo("sun" if dark else "crescent_moon"))
         win.theme_btn.setToolTip("حالت روشن" if dark else "حالت تیره")
+        if hasattr(win, "sidebar"):
+            win.sidebar.restyle()
+        win.home_name.setStyleSheet(f"color:{'#F1EFFA' if dark else '#24213A'}")
+        if hasattr(win, "refresh_home_side"):
+            win.refresh_home_side()
 
     def toggle_theme():
         eng.cfg["theme"] = "light" if isDarkTheme() else "dark"
@@ -777,40 +808,177 @@ def build_home(win):
             win.theme_combo.blockSignals(False)
     win.theme_btn.clicked.connect(toggle_theme)
     win.sync_theme_btn = sync_theme_btn
+    top.addWidget(win.theme_btn)
+    top.addWidget(win.bell_btn)
+    top.addSpacing(6)
+    uname = T.user_name(eng.cfg)
+    win.home_name = QLabel(uname)
+    win.home_name.setFont(T.font(10, True))
+    top.addWidget(win.home_name)
+    win.home_avatar = T.Avatar(uname, 40)
+    top.addWidget(win.home_avatar)
     sync_theme_btn()
-    area.head.addWidget(win.theme_btn)
 
-    # status card
-    card = CardWidget()
-    cl = QHBoxLayout(card)
-    cl.setContentsMargins(20, 18, 20, 18)
-    cl.setSpacing(16)
-    win.dot = StatusDot()
-    cl.addWidget(win.dot)
-    col = QVBoxLayout()
-    col.setSpacing(4)
-    win.state_label = SubtitleLabel(STATE_TEXT["loading"])
-    win.hint_label = BodyLabel("")
-    win.hint_label.setWordWrap(True)
-    col.addWidget(win.state_label)
-    col.addWidget(win.hint_label)
-    cl.addLayout(col, 1)
-    win.test_btn = PrimaryPushButton(FIF.MICROPHONE, "ضبط آزمایشی")
+    # ---- two columns: main (right) and side (left)
+    cols = QHBoxLayout()
+    cols.setSpacing(18)
+    main = QVBoxLayout()
+    main.setSpacing(16)
+    side = QVBoxLayout()
+    side.setSpacing(16)
+    cols.addLayout(main, 1)
+    sidew = QWidget()
+    sidew.setFixedWidth(286)
+    sidew.setLayout(side)
+    side.setContentsMargins(0, 0, 0, 0)
+    cols.addWidget(sidew, 0, Qt.AlignTop)
+    lay.addLayout(cols)
+
+    # hero banner
+    first = uname.split()[0] if uname else ""
+    hero = T.Hero(f"سلام{(' ' + first) if first else ''}، {T.greeting()}!", "", "studio_microphone", "sparkles")
+    win.dot = T.Pill(STATE_TEXT["loading"], STATE_COLOR["loading"])
+    hero.top.insertWidget(0, win.dot)
+    win.state_label = hero.title
+
+    def set_home_name():
+        n = T.user_name(eng.cfg)
+        win.home_name.setText(n)
+        win.home_avatar.letter = (n or "؟").strip()[:1]
+        win.home_avatar.update()
+        f_ = n.split()[0] if n else ""
+        hero.title.setText(f"سلام{(' ' + f_) if f_ else ''}، {T.greeting()}!")
+    win.set_home_name = set_home_name
+    win.hint_label = hero.sub
+    win.test_btn = hero.add_button(T.hero_button("ضبط آزمایشی", solid=True))
     win.test_btn.setToolTip("بدون تایپ جایی، فقط متن را در تاریخچه نشان می‌دهد")
     win.test_btn.clicked.connect(lambda: eng.toggle(False))
-    cl.addWidget(win.test_btn)
-    lay.addWidget(card)
+    song_btn = hero.add_button(T.hero_button("پیدا کردن آهنگ"))
+    song_btn.clicked.connect(lambda: win.switchTo(win.song_page))
+    hero.finish()
+    T.shadow(hero, 34, 60, 10)
+    main.addWidget(hero)
 
     # stats
     row = QHBoxLayout()
-    row.setSpacing(12)
+    row.setSpacing(14)
     win.stat_model = StatCard("robot", "مدل فعال", "—")
     win.stat_key = StatCard("keyboard", "کلید میانبر", key_label(eng.cfg["hotkey"]))
     win.stat_words = StatCard("fire", "کلمات امروز", fa_digits(eng.stats.today()))
     for w in (win.stat_model, win.stat_key, win.stat_words):
+        T.shadow(w, 24, 16, 4)
         row.addWidget(w)
-    lay.addLayout(row)
+    main.addLayout(row)
 
+    # ---- side: today's goal
+    goal_card = SimpleCardWidget()
+    T.shadow(goal_card, 24, 16, 4)
+    gl = QVBoxLayout(goal_card)
+    gl.setContentsMargins(18, 16, 18, 18)
+    gl.setSpacing(10)
+    gt = BodyLabel("هدف امروز")
+    gt.setFont(T.font(11, True))
+    gl.addWidget(gt)
+    gsub = CaptionLabel("هر چه بیشتر بگویی، کمتر تایپ می‌کنی")
+    gsub.setTextColor(QColor(130, 125, 150), QColor(170, 165, 190))
+    gl.addWidget(gsub)
+    goal_rows = []
+    for emoji_, color_ in (("fire", "#7C6CF2"), ("stopwatch", "#FF8A3D")):
+        r_ = QHBoxLayout()
+        r_.setSpacing(10)
+        r_.addWidget(T.IconTile(emoji_, color_, 36))
+        c_ = QVBoxLayout()
+        c_.setSpacing(5)
+        bar = T.SoftBar(color_)
+        lbl = QHBoxLayout()
+        a_ = CaptionLabel("")
+        b_ = CaptionLabel("")
+        b_.setTextColor(QColor(130, 125, 150), QColor(170, 165, 190))
+        lbl.addWidget(a_)
+        lbl.addStretch(1)
+        lbl.addWidget(b_)
+        c_.addWidget(bar)
+        c_.addLayout(lbl)
+        r_.addLayout(c_, 1)
+        gl.addLayout(r_)
+        goal_rows.append((bar, a_, b_))
+    side.addWidget(goal_card)
+
+    def recent_card(title, emoji_list, on_all):
+        card = SimpleCardWidget()
+        T.shadow(card, 24, 16, 4)
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setSpacing(8)
+        cl.addWidget(T.SectionTitle(title, "دیدن همه", on_all))
+        body = QVBoxLayout()
+        body.setSpacing(6)
+        cl.addLayout(body)
+        side.addWidget(card)
+        return body
+
+    songs_body = recent_card("آهنگ‌های اخیر", None, lambda: win.switchTo(win.song_page))
+    dls_body = recent_card("دانلودهای اخیر", None, lambda: win.switchTo(win.yt_page))
+    side.addStretch(1)
+
+    def fill_recent(body, items, emoji_, color_, sub_key, open_page, btn_text):
+        while body.count():
+            it = body.takeAt(0)
+            if it.widget():
+                it.widget().hide()
+                it.widget().deleteLater()
+        if not items:
+            e_ = CaptionLabel("هنوز چیزی نیست")
+            e_.setTextColor(QColor(140, 135, 160), QColor(160, 155, 180))
+            body.addWidget(e_)
+            return
+        for n, it in enumerate(items[:3]):
+            w = T.SoftRow()
+            rl = QHBoxLayout(w)
+            rl.setContentsMargins(8, 7, 8, 7)
+            rl.setSpacing(9)
+            rl.addWidget(T.IconTile(emoji_, T.TILE_COLORS[(n + 1) % len(T.TILE_COLORS)], 34))
+            cc = QVBoxLayout()
+            cc.setSpacing(0)
+            t_ = BodyLabel(it.get("title", ""))
+            t_.setFont(T.font(9, True))
+            t_.setMaximumWidth(140)
+            t_.setText(t_.fontMetrics().elidedText(it.get("title", ""), Qt.ElideLeft if False else Qt.ElideRight, 140))
+            s_ = CaptionLabel(sub_key(it))
+            s_.setTextColor(QColor(140, 135, 160), QColor(160, 155, 180))
+            s_.setText(s_.fontMetrics().elidedText(sub_key(it), Qt.ElideRight, 140))
+            cc.addWidget(t_)
+            cc.addWidget(s_)
+            rl.addLayout(cc, 1)
+            b = PrimaryPushButton(btn_text)
+            b.setFixedHeight(28)
+            b.clicked.connect(open_page)
+            rl.addWidget(b)
+            body.addWidget(w)
+
+    def refresh_side():
+        words = eng.stats.today()
+        goal = int(eng.cfg.get("daily_goal", 300) or 300)
+        bar, a_, b_ = goal_rows[0]
+        bar.set_value(words / goal)
+        a_.setText(fa_digits(f"{words} از {goal} کلمه"))
+        b_.setText(fa_digits(f"{min(100, int(words * 100 / goal))}٪"))
+        mins = eng.stats.saved_minutes() if hasattr(eng.stats, "saved_minutes") else 0
+        bar, a_, b_ = goal_rows[1]
+        bar.set_value(min(1.0, mins / 60))
+        a_.setText(fa_digits(f"{mins:.0f} دقیقه وقت صرفه‌جویی شده"))
+        b_.setText("تا امروز")
+        songs = list(reversed(eng.cfg.get("song_recent", [])))
+        fill_recent(songs_body, songs, "musical_note", "#F2558E", lambda i: i.get("artist", ""),
+                    lambda: win.switchTo(win.song_page), "باز کن")
+        dls = list(reversed(eng.cfg.get("yt_recent", [])))
+        fill_recent(dls_body, dls, "clapper_board", "#3B8BF5",
+                    lambda i: fa_digits(f"{i.get('quality', '')}p" if str(i.get('quality', '')).isdigit() else "صدا"),
+                    lambda: win.switchTo(win.yt_page), "باز کن")
+    win.refresh_home_side = refresh_side
+
+    lay_main = lay
+    lay = main
     # history: a collection with list / grid / icons / text views
     from ui_collection import CollectionView
     lay.addSpacing(6)
@@ -827,8 +995,30 @@ def build_home(win):
     clear_btn.setToolTip("پاک کردن همه")
     hv.extra.addWidget(export_btn)
     hv.extra.addWidget(clear_btn)
-    lay.addWidget(hv)
+    hv_card = SimpleCardWidget()
+    T.shadow(hv_card, 24, 16, 4)
+    hvl = QVBoxLayout(hv_card)
+    hvl.setContentsMargins(16, 14, 16, 14)
+    hvl.addWidget(hv)
+    lay.addWidget(hv_card)
     lay.addStretch(1)
+    lay_main.addStretch(1)
+    if hasattr(hv, "search"):
+        win.home_search.textChanged.connect(hv.search.setText)
+        hv.search.hide()                   # the top bar's search box drives it
+    refresh_side()
+
+    # responsive: the side column folds away when the window is narrow
+    from PySide6.QtCore import QObject as _QO, QEvent as _QE
+
+    class _Fit(_QO):
+        def eventFilter(self, o, e):
+            if e.type() == _QE.Resize:
+                sidew.setVisible(o.width() >= 1010)
+            return False
+    area._fit = _Fit(area)
+    area.viewport().installEventFilter(area._fit)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
     def copy_item(item):
         QGuiApplication.clipboard().setText(item["text"])
@@ -851,6 +1041,8 @@ def build_home(win):
         win.stat_words.set_value(fa_digits(eng.stats.today()))
         if hasattr(win, "refresh_stats"):
             win.refresh_stats()
+        if hasattr(win, "refresh_home_side"):
+            win.refresh_home_side()
 
     def add_card(item, top=True):
         render_history()
@@ -1009,7 +1201,19 @@ def build_settings(win):
         eng.save()
         apply_theme(cfg)
     card(g, "sparkles", "رنگ اصلی", "رنگ دکمه‌ها و جزئیات برنامه",
-         combo({k: v[0] for k, v in ACCENTS.items()}, cfg.get("accent", "orange"), set_accent))
+         combo({k: v[0] for k, v in ACCENTS.items()}, cfg.get("accent", "violet"), set_accent))
+    name_edit = LineEdit()
+    name_edit.setFixedWidth(240)
+    name_edit.setPlaceholderText("مثلاً محمد")
+    name_edit.setText(cfg.get("user_name", ""))
+
+    def set_name():
+        cfg["user_name"] = name_edit.text().strip()
+        eng.save()
+        if hasattr(win, "set_home_name"):
+            win.set_home_name()
+    name_edit.editingFinished.connect(set_name)
+    card(g, "writing_hand", "اسم تو", "برای خوش‌آمدگویی بالای داشبورد", name_edit)
     card(g, "speech_balloon", "پیام شناور روی صفحه", "نمایش وضعیت موقع ضبط و نوشتن", switch(None, "show_overlay"))
     card(g, "light_bulb", "جای پیام شناور", "پایین یا بالای صفحه",
          combo({"bottom": "پایین صفحه", "top": "بالای صفحه"}, cfg.get("overlay_pos", "bottom"),
@@ -1865,7 +2069,7 @@ def build_update(win):
 def apply_theme(cfg):
     t = cfg.get("theme", "dark")
     setTheme({"light": Theme.LIGHT, "dark": Theme.DARK}.get(t, Theme.AUTO), lazy=True)
-    color = ACCENTS.get(cfg.get("accent", "orange"), ACCENTS["orange"])[1]
+    color = ACCENTS.get(cfg.get("accent", "violet"), ACCENTS["violet"])[1]
     if color is None:
         try:
             if sys.platform == "win32":
@@ -1913,22 +2117,40 @@ class MainWindow(FluentWindow):
                              NavigationItemPosition.BOTTOM)
         self.addSubInterface(self.settings, emo("gear"), "تنظیمات", NavigationItemPosition.BOTTOM)
         self.addSubInterface(self.about, emo("information"), "درباره", NavigationItemPosition.BOTTOM)
-        # Persian layout: navigation on the right, always open like Windows 11 Settings
+        # dashboard look: our own white rounded side panel on the right instead of the Fluent navigation
+        import ui_theme
+        from qfluentwidgets import setCustomStyleSheet
         self.hBoxLayout.setDirection(QBoxLayout.RightToLeft)
-        self.navigationInterface.setLayoutDirection(Qt.RightToLeft)
-        self.navigationInterface.setExpandWidth(210)
-        self.navigationInterface.setReturnButtonVisible(False)
-        self.navigationInterface.setMenuButtonVisible(False)
-        self.navigationInterface.setCollapsible(False)
-        try:
-            self.navigationInterface.panel.vBoxLayout.setContentsMargins(0, 48, 0, 5)
-        except Exception:
-            pass
+        self.navigationInterface.hide()
+        self.sidebar = ui_theme.Sidebar(core.VERSION)
+        for page, e_, t_, bottom in ((self.home, "house", "داشبورد", False),
+                                     (self.translate_page, "globe_with_meridians", "مترجم", False),
+                                     (self.yt_page, "clapper_board", "دانلودر یوتیوب", False),
+                                     (self.song_page, "headphone", "آهنگ‌یاب", False),
+                                     (self.stats_page, "bar_chart", "آمار", False),
+                                     (self.dict_page, "books", "واژه‌نامه", False),
+                                     (self.models, "robot", "مدل‌ها", False),
+                                     (self.settings, "gear", "تنظیمات", True),
+                                     (self.about, "information", "درباره", True)):
+            self.sidebar.add(page, e_, t_, bottom)
+        self.sidebar.pageClicked.connect(self.switchTo)
+        self.sidebar.card_btn.clicked.connect(lambda: self.switchTo(self.update_page))
+        side_wrap = QWidget()
+        swl = QVBoxLayout(side_wrap)
+        swl.setContentsMargins(0, 44, 16, 16)
+        swl.addWidget(self.sidebar)
+        self.hBoxLayout.insertWidget(0, side_wrap)
+        self.stackedWidget.currentChanged.connect(lambda _i: self._on_page())
+        setCustomStyleSheet(self.stackedWidget, "StackedWidget{border:none;background:transparent}",
+                            "StackedWidget{border:none;background:transparent}")
         try:
             self.setMicaEffectEnabled(False)
         except Exception:
             pass
-        self.setCustomBackgroundColor(QColor("#F3F3F3"), QColor("#0C0C0C"))
+        self.setCustomBackgroundColor(ui_theme.BG_LIGHT, ui_theme.BG_DARK)
+        self.resize(1320, 840)
+        self.setMinimumWidth(900)
+        self.sidebar.set_current(self.home)
 
         self.stackedWidget.currentChanged.connect(
             lambda _i: self.engine.load_mt() if self.stackedWidget.currentWidget() is self.translate_page
@@ -1949,6 +2171,12 @@ class MainWindow(FluentWindow):
         self.move(scr.center().x() - self.width() // 2, scr.center().y() - self.height() // 2)
         self.refresh_status()
 
+    def _on_page(self):
+        page = self.stackedWidget.currentWidget()
+        self.sidebar.set_current(page)
+        if page is self.home and hasattr(self, "refresh_home_side"):
+            self.refresh_home_side()
+
     # ---------- helpers
     def toast(self, text, kind="info", ms=2500):
         fn = {"success": InfoBar.success, "warning": InfoBar.warning,
@@ -1963,8 +2191,7 @@ class MainWindow(FluentWindow):
     def refresh_status(self):
         eng = self.engine
         s = eng.state
-        self.dot.set_color(STATE_COLOR.get(s, "#8A8A8A"))
-        self.state_label.setText(STATE_TEXT.get(s, s))
+        self.dot.set(STATE_TEXT.get(s, s), STATE_COLOR.get(s, "#8A8A8A"))
         k = key_label(eng.cfg["hotkey"])
         hint = {
             "ready": (f"هر جا مکان‌نما هست، کلید {k} را نگه دار، حرف بزن و رها کن."
@@ -1978,6 +2205,7 @@ class MainWindow(FluentWindow):
         }.get(s, "")
         self.hint_label.setText(hint)
         self.test_btn.setText("توقف و نوشتن" if s == "recording" else "ضبط آزمایشی")
+        self.sidebar.set_update(bool(getattr(self, "pending_update_tab", False)))
         self.test_btn.setEnabled(s in ("ready", "recording"))
         name = eng.tr.name
         self.stat_model.set_value(core.MODELS.get(name, {}).get("title", name or "—"))
@@ -2134,6 +2362,8 @@ def run(tray_mode=False, ui_selftest=None):
         QLocalServer.removeServer(IPC_NAME)
 
     load_fonts(app)
+    import ui_theme
+    ui_theme.patch_cards()
     cfg = core.load_config()
     apply_theme(cfg)
     engine = Engine(cfg, core.History(), core.Stats())
@@ -2192,6 +2422,14 @@ def run(tray_mode=False, ui_selftest=None):
             while time.time() - t < 0.8:
                 app.processEvents()
             win.grab().save(f"{ui_selftest}-home-light.png")
+            setTheme(Theme.DARK)
+            win.sync_theme_btn()
+            t = time.time()
+            while time.time() - t < 0.8:
+                app.processEvents()
+            win.grab().save(f"{ui_selftest}-home-dark.png")
+            setTheme(Theme.LIGHT)
+            win.sync_theme_btn()
             from PySide6.QtGui import QFontInfo
             for wdg in (win.state_label, win.hint_label, win.test_btn, win.stat_words.val):
                 log(f"font check {type(wdg).__name__}: {QFontInfo(wdg.font()).family()}")

@@ -211,11 +211,11 @@ def build_songfinder(win):
     eng = win.engine
     cfg = eng.cfg
     area, lay = page_shell("song", "آهنگ‌یاب", "headphone")
-    intro = BodyLabel("یک فایل آهنگ یا ویدیو بده، یا بگذار صدایی که الان روی کامپیوتر پخش می‌شود را بشنود؛ "
-                      "اسم آهنگ و خواننده را پیدا می‌کند و نسخهٔ کامل را با یک کلیک دانلود می‌کند. "
-                      "می‌توانی فایل را روی همین صفحه بکشی و رها کنی.")
-    intro.setWordWrap(True)
-    lay.addWidget(intro)
+    import ui_theme
+    ui_theme.page_hero(area, lay, "آهنگ‌یاب",
+                       "یک فایل آهنگ یا ویدیو بده، یا بگذار صدایی که الان روی کامپیوتر پخش می‌شود را بشنود؛ "
+                       "اسم آهنگ و خواننده را پیدا می‌کند و نسخهٔ کامل را با یک کلیک دانلود می‌کند. "
+                       "می‌توانی فایل را روی همین صفحه بکشی و رها کنی.", "headphone", "musical_note")
     state = {"busy": False}
 
     row = QHBoxLayout()

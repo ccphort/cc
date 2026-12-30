@@ -321,7 +321,7 @@ class CollectionView(QWidget):
         keys = [s[0] for s in self.sorts]
         self.sort_box.setCurrentIndex(keys.index(self.sort) if self.sort in keys else 0)
         self.sort_box.currentIndexChanged.connect(self._on_sort)
-        self.sort_box.setMinimumWidth(150)
+        self.sort_box.setMinimumWidth(130)
         head.addWidget(self.sort_box)
         self.mode_btns = {}
         for k, icon, tip in MODES:
